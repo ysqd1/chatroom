@@ -27,6 +27,12 @@ MAX_SEARCH_LIMIT = 100
 KICK_REASON = "账号在别处登录，当前连接已断开。请重新登录。"
 AGENT_NAME = "Agent"
 
+# SQLite 整数的取值范围。请求里的编号字段超出这个范围时，绑定参数会抛
+# OverflowError（不属于 sqlite3.Error），读线程会带着未处理异常死掉，
+# 所以在入口处先把超范围的值拒成 INVALID_INPUT。
+SQLITE_INT_MIN = -(2**63)
+SQLITE_INT_MAX = 2**63 - 1
+
 
 def message_frame(group_id: int, msg: dict[str, Any]) -> dict[str, Any]:
     """把一条数据库消息包成 MSG 帧，投递和拉记录共用同样的字段。"""
@@ -314,7 +320,11 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     assert sender is not None
     group_id = msg.get("group_id")
     text = msg.get("text")
-    if not isinstance(group_id, int) or isinstance(group_id, bool):
+    if (
+        not isinstance(group_id, int)
+        or isinstance(group_id, bool)
+        or not SQLITE_INT_MIN <= group_id <= SQLITE_INT_MAX
+    ):
         conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
         return
     if not isinstance(text, str) or not 1 <= len(text) <= MAX_MESSAGE_LEN:
@@ -370,8 +380,13 @@ def _handle_recall(
 
 
 def _int_or_none(value: Any) -> int | None:
-    """把请求里的编号字段转成 int；缺失、布尔或类型不对时返回 None。"""
-    if isinstance(value, int) and not isinstance(value, bool):
+    """把请求里的编号字段转成 int；缺失、布尔、类型不对或超出 SQLite
+    整数范围时返回 None（超范围的值直通绑定参数会抛 OverflowError）。"""
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and SQLITE_INT_MIN <= value <= SQLITE_INT_MAX
+    ):
         return value
     return None
 

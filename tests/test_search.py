@@ -8,6 +8,7 @@ GROUPS 推送，断言前先消费掉（make_group 里已经收干净）。
 from tests.harness import FrameClient, ServerFixture
 from tests.test_auth import register_and_login
 from tests.test_group_chat import create_group, make_group, quiet
+from tests.test_member_mgmt import add_members, invite_notice
 from tests.test_recall import send_message
 
 
@@ -67,6 +68,38 @@ class SearchScopeTests(ServerFixture):
         self.assertEqual(result["type"], "ERROR")
         self.assertEqual(result["code"], "NOT_MEMBER")
         self.assertEqual(result["msg"], "你不是这个群聊的成员。")
+
+    def test_new_member_cannot_search_messages_before_joining(self) -> None:
+        alice, bob, _carol, group_id = make_group(self)
+        # 丁被拉进来之前群里的话
+        send_message(alice, group_id, "加入前只有老成员记得的咒语芝麻开门", 20)
+        quiet(alice, bob)
+
+        dave = self.make_client()
+        register_and_login(dave, "丁")
+        quiet(alice, bob, dave)
+        add_members(alice, group_id, ["丁"], ref=31)
+        invite_notice(alice)
+        invite_notice(bob)
+        invite_notice(dave)
+        quiet(alice, bob, dave)
+
+        # 入群之后的话丁能搜到，入群之前的搜不到
+        send_message(alice, group_id, "入群后的咒语阿里巴巴", 32)
+        quiet(alice, bob, dave)
+        result = search(dave, group_id, "咒语", 50)
+        self.assertEqual(result["type"], "SEARCH_RESULT")
+        self.assertEqual(len(result["messages"]), 1)
+        self.assertEqual(result["messages"][0]["text"], "入群后的咒语阿里巴巴")
+        result = search(dave, group_id, "芝麻开门", 51)
+        self.assertEqual(result["messages"], [])
+
+        # 同样的词老成员甲搜得到：过滤按成员自己的加入时间算
+        result = search(alice, group_id, "芝麻开门", 52)
+        self.assertEqual(len(result["messages"]), 1)
+        self.assertEqual(
+            result["messages"][0]["text"], "加入前只有老成员记得的咒语芝麻开门"
+        )
 
     def test_search_unknown_group_is_rejected(self) -> None:
         stranger = self.make_client()

@@ -278,10 +278,36 @@
     if (before) fields.before = before;
     apiRequest("GET_HISTORY", fields).then(function (result) {
       if (!result.ok) {
+        // 失败也要把 loading 复位，不然这个聊天的加载和翻页被永久挡住
+        var thread = state.messages[chatId];
+        if (thread) thread.loading = false;
         showToast(result.msg || "拉取聊天记录失败。");
         return;
       }
       callback(result.data.messages || []);
+    });
+  }
+
+  // 向上拉一页更早的消息：去重后插到最前面，按这一页的条数更新 hasMore。
+  // loadOlderMessages 和 locateMatch 共用；拉取失败时 loadHistory 已把
+  // loading 复位，onLoaded 不会被调用。
+  function prependOlderMessages(chatId, onLoaded) {
+    var thread = threadFor(chatId);
+    thread.loading = true;
+    var oldest = thread.list.length ? thread.list[0].msg_id : null;
+    loadHistory(chatId, oldest, function (messages) {
+      thread.loading = false;
+      if (state.activeChatId !== chatId) return;
+      if (messages.length) {
+        messages.reverse().forEach(function (m) {
+          if (!thread.ids[m.msg_id]) {
+            thread.ids[m.msg_id] = true;
+            thread.list.unshift(m);
+          }
+        });
+      }
+      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+      onLoaded(messages);
     });
   }
 
@@ -323,24 +349,10 @@
     if (!thread.loaded || thread.loading || !thread.hasMore) return;
     if (els.messagesViewport.scrollTop > 60) return;
     var viewport = els.messagesViewport;
-    thread.loading = true;
     var prevHeight = viewport.scrollHeight;
     var prevTop = viewport.scrollTop;
-    var oldest = thread.list.length ? thread.list[0].msg_id : null;
-    loadHistory(chatId, oldest, function (messages) {
-      thread.loading = false;
-      if (state.activeChatId !== chatId) return;
-      if (!messages.length) {
-        thread.hasMore = false;
-        return;
-      }
-      messages.reverse().forEach(function (m) {
-        if (!thread.ids[m.msg_id]) {
-          thread.ids[m.msg_id] = true;
-          thread.list.unshift(m);
-        }
-      });
-      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+    prependOlderMessages(chatId, function (messages) {
+      if (!messages.length) return;
       renderChat(false);
       // 保持视口里原来的内容不跳动
       viewport.scrollTop = viewport.scrollHeight - prevHeight + prevTop;
@@ -976,23 +988,7 @@
     }
     if (!thread.hasMore || thread.loading) return;
     // 命中的消息还没加载：继续向上翻页，把它拉出来再定位
-    thread.loading = true;
-    var oldest = thread.list.length ? thread.list[0].msg_id : null;
-    loadHistory(chatId, oldest, function (messages) {
-      thread.loading = false;
-      if (state.activeChatId !== chatId) return;
-      if (!messages.length) {
-        thread.hasMore = false;
-        renderChat(false);
-        return;
-      }
-      messages.reverse().forEach(function (m) {
-        if (!thread.ids[m.msg_id]) {
-          thread.ids[m.msg_id] = true;
-          thread.list.unshift(m);
-        }
-      });
-      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+    prependOlderMessages(chatId, function () {
       if (thread.ids[msgId]) {
         renderChat(false, msgId);
       } else if (thread.hasMore) {
@@ -1070,6 +1066,22 @@
 
   // --- 新建群聊弹窗 ---
 
+  // 弹窗里一行用户勾选项：复选框 + 用户名 + 在线/离线。
+  // 新建群聊和拉人两个弹窗共用。
+  function buildUserCheckItem(u) {
+    var label = document.createElement("label");
+    label.className = "check-item";
+    label.innerHTML =
+      '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
+      '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
+      '<span style="font-size:11.5px;color:' +
+      (u.online ? "var(--status-online)" : "var(--text-muted)") +
+      ';">' +
+      (u.online ? "在线" : "离线") +
+      "</span>";
+    return label;
+  }
+
   function openCreateGroupModal() {
     els.newGroupName.value = "";
     els.createGroupError.classList.remove("show");
@@ -1092,16 +1104,7 @@
       });
       els.createGroupMemberList.innerHTML = "";
       others.forEach(function (u) {
-        var label = document.createElement("label");
-        label.className = "check-item";
-        label.innerHTML =
-          '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
-          '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
-          '<span style="font-size:11.5px;color:' +
-          (u.online ? "var(--status-online)" : "var(--text-muted)") +
-          ';">' +
-          (u.online ? "在线" : "离线") +
-          "</span>";
+        var label = buildUserCheckItem(u);
         label.querySelector("input").addEventListener("change", updateSelectedCount);
         els.createGroupMemberList.appendChild(label);
       });
@@ -1201,17 +1204,7 @@
         return;
       }
       candidates.forEach(function (u) {
-        var label = document.createElement("label");
-        label.className = "check-item";
-        label.innerHTML =
-          '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
-          '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
-          '<span style="font-size:11.5px;color:' +
-          (u.online ? "var(--status-online)" : "var(--text-muted)") +
-          ';">' +
-          (u.online ? "在线" : "离线") +
-          "</span>";
-        els.addMembersList.appendChild(label);
+        els.addMembersList.appendChild(buildUserCheckItem(u));
       });
     });
   }
