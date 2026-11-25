@@ -1,0 +1,8 @@
+# 开发时的静态检查配置。ruff、mypy、node 只是检查工具，不是产品依赖。
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+
+[tool.ruff]
+target-version = "py312"

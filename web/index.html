@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智能聊天室 · TCP Socket &amp; AI Agent</title>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="toast-stack" id="toastStack"></div>
+
+  <!-- Auth Screen -->
+  <div class="auth-screen open" id="authScreen">
+    <div class="auth-card">
+      <div style="display:flex;align-items:center;gap:11px;">
+        <div class="avatar" style="width:38px;height:38px;">
+          <img id="authAgentAvatar" alt="Agent 头像" />
+        </div>
+        <div>
+          <div style="font-size:15.5px;font-weight:600;">智能聊天室</div>
+          <div style="font-size:12px;color:var(--text-secondary);">TCP Socket · AI Agent</div>
+        </div>
+      </div>
+
+      <div class="auth-tabs">
+        <button class="auth-tab active" id="tabLogin" type="button">登录</button>
+        <button class="auth-tab" id="tabRegister" type="button">注册</button>
+      </div>
+
+      <div class="auth-error" id="authError"></div>
+
+      <form id="authForm" style="display:flex;flex-direction:column;gap:11px;">
+        <div>
+          <label for="authUsername" style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px;">用户名（1-20 字符，不可为 Agent）</label>
+          <input id="authUsername" class="field-input" maxlength="20" placeholder="请输入用户名" autocomplete="off" />
+        </div>
+        <div>
+          <label for="authPassword" style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px;">密码</label>
+          <input id="authPassword" type="password" class="field-input" placeholder="请输入密码" />
+        </div>
+        <button type="submit" class="btn-primary" id="authSubmitBtn" style="margin-top:4px;">登录</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div class="app-shell" id="appShell">
+    <!-- Left Narrow Rail -->
+    <nav class="nav-rail" aria-label="主导航">
+      <div class="rail-group">
+        <button class="rail-btn active" id="navChatsBtn" type="button" title="聊天">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"></path>
+          </svg>
+          <span class="rail-badge" id="totalUnreadBadge" style="display:none;">0</span>
+        </button>
+
+        <button class="rail-btn" id="navContactsBtn" type="button" title="通讯录">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <span class="rail-dot" id="onlineCountDot"></span>
+        </button>
+      </div>
+
+      <div class="rail-group">
+        <button class="self-avatar-btn" id="selfProfileBtn" type="button" title="当前账号">
+          <span id="selfInitials"></span>
+          <span class="self-status-indicator" id="selfStatusDot"></span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Middle Sidebar: Chat List or Contacts -->
+    <aside class="sidebar">
+      <div id="chatListHeader">
+        <div class="sidebar-header">
+          <div class="search-box">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+            <input id="globalSearchInput" class="search-input" maxlength="50" placeholder="搜索" />
+            <span class="search-kbd" id="searchKbdHint">Ctrl K</span>
+            <button id="globalSearchClear" class="search-clear" type="button" style="display:none;" title="清除">×</button>
+          </div>
+        </div>
+
+        <div class="sidebar-subbar">
+          <div class="sidebar-heading-row">
+            <span class="sidebar-heading">聊天</span>
+            <button class="icon-square-btn" id="createGroupBtn" type="button" title="新建群聊">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+              </svg>
+            </button>
+          </div>
+          <div class="filter-pills" id="filterPills">
+            <button type="button" class="filter-pill active" data-filter="all">全部</button>
+            <button type="button" class="filter-pill" data-filter="unread">未读</button>
+            <button type="button" class="filter-pill" data-filter="private">私聊</button>
+            <button type="button" class="filter-pill" data-filter="group">群聊</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-title-bar" id="contactsHeader" style="display:none;">
+        <div>
+          <div class="sidebar-title">通讯录</div>
+          <div class="sidebar-subtitle" id="onlineCountLabel">当前 0 人在线</div>
+        </div>
+      </div>
+
+      <div class="sidebar-scroll" id="sidebarContent"></div>
+    </aside>
+
+    <!-- Right Main Chat Pane -->
+    <main class="main-pane">
+      <div class="reconnect-banner hidden" id="reconnectBanner">
+        <span class="pulse-dot" style="background:#F0C674;"></span>
+        <span>连接已断开，正在重连…</span>
+        <button class="btn-mini secondary" id="reconnectNowBtn" type="button" style="height:22px;padding:0 8px;font-size:11.5px;">恢复连接</button>
+      </div>
+
+      <header class="chat-header" id="chatHeader" style="display:none;">
+        <div class="chat-header-left">
+          <button class="mobile-back-btn" id="mobileBackBtn" type="button" title="返回">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 18-6-6 6-6"></path>
+            </svg>
+          </button>
+          <div class="avatar sm" id="activeChatAvatar" style="width:28px;height:28px;font-size:12px;"></div>
+          <div class="chat-title-row">
+            <h1 class="chat-title" id="activeChatName"></h1>
+            <span class="chat-meta-tag" id="activeChatMeta"></span>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button class="header-icon-btn" id="toggleInChatSearchBtn" type="button" title="聊天内搜索">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+          </button>
+          <button class="header-icon-btn" id="toggleDrawerBtn" type="button" title="成员与详情">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <path d="M12 16v-4"></path>
+              <path d="M12 8h.01"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="inchat-search-bar hidden" id="inChatSearchBar">
+        <div class="inchat-search-inner">
+          <div class="search-box" style="flex:1;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+            <input id="inChatSearchInput" class="search-input" maxlength="50" placeholder="搜索当前聊天的可见记录…" style="padding-right:12px;" />
+          </div>
+          <span class="inchat-match-count" id="inChatMatchCount">0 条结果</span>
+          <button class="icon-square-btn" id="inChatPrevBtn" type="button" title="上一条">↑</button>
+          <button class="icon-square-btn" id="inChatNextBtn" type="button" title="下一条">↓</button>
+          <button class="icon-square-btn" id="closeInChatSearchBtn" type="button" title="关闭">×</button>
+        </div>
+      </div>
+
+      <div class="empty-chat-state" id="emptyChatState" style="display:flex;">
+        <div class="empty-chat-avatar">
+          <img id="emptyAgentAvatar" alt="Agent 头像" />
+        </div>
+        <div style="font-size:15px;font-weight:500;color:var(--text-primary);">搜索群聊或联系人，开始聊天</div>
+        <div style="font-size:13px;max-width:340px;line-height:1.55;">
+          在左侧搜索群聊加入，或从通讯录发起私聊；消息开头输入 <code style="font-family:var(--font-mono);color:var(--text-primary);">@Agent</code> 可检索当前聊天记录。
+        </div>
+      </div>
+
+      <div class="messages-viewport" id="messagesViewport">
+        <div class="messages-column" id="messagesColumn"></div>
+      </div>
+
+      <div class="composer-dock" id="composerDock">
+        <div class="composer-box">
+          <button class="at-agent-btn" id="insertAtAgentBtn" type="button" title="在开头插入 @Agent">
+            <img id="composerAgentAvatar" alt="" />
+            <span id="insertAtAgentLabel">@Agent</span>
+          </button>
+          <textarea
+            id="messageInput"
+            class="composer-input"
+            rows="1"
+            maxlength="2000"
+            placeholder="发送消息，或以 @Agent 开头检索记录…"
+          ></textarea>
+          <span class="char-counter" id="charCounter" style="display:none;">0/2000</span>
+          <button class="send-btn" id="sendBtn" type="button" title="发送 (Enter)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m22 2-7 20-4-9-9-4Z"></path>
+              <path d="M22 2 11 13"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Right Info Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="info-drawer" id="infoDrawer" aria-label="聊天详情">
+    <div class="drawer-header">
+      <span style="font-size:14.5px;font-weight:600;" id="drawerTitle">聊天详情</span>
+      <button class="header-icon-btn" id="closeDrawerBtn" type="button" title="关闭">×</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Self Profile Popover -->
+  <div class="popover" id="profilePopover">
+    <div class="popover-header">
+      <div style="font-size:14px;font-weight:600;" id="popoverUsername"></div>
+      <div style="font-size:11.5px;color:var(--text-secondary);" id="popoverConnState"></div>
+    </div>
+    <button class="popover-item danger" id="logoutBtn" type="button">
+      <span>退出登录</span>
+      <span style="font-size:11px;">LOGOUT</span>
+    </button>
+  </div>
+
+  <!-- Create Group Modal -->
+  <div class="modal-backdrop" id="createGroupModal">
+    <div class="modal-card">
+      <div class="modal-title">新建群聊</div>
+      <div class="modal-desc">群聊至少需要 3 人（除你之外至少再选 2 名用户）。</div>
+      <div>
+        <label for="newGroupName" style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px;">群聊名称（最多 30 字）</label>
+        <input id="newGroupName" class="field-input" maxlength="30" placeholder="例如：周末联调群" />
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:5px;">选择成员（已选 <span id="selectedMemberCount">0</span> 人）</div>
+        <div class="check-list" id="createGroupMemberList"></div>
+      </div>
+      <div class="auth-error" id="createGroupError"></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="cancelCreateGroupBtn" type="button">取消</button>
+        <button class="btn-primary" id="confirmCreateGroupBtn" type="button">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Members Modal -->
+  <div class="modal-backdrop" id="addMembersModal">
+    <div class="modal-card">
+      <div class="modal-title">拉人进群</div>
+      <div class="modal-desc">新加入的成员只能看到加入之后产生的消息。</div>
+      <div class="check-list" id="addMembersList"></div>
+      <div class="auth-error" id="addMembersError"></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="cancelAddMembersBtn" type="button">取消</button>
+        <button class="btn-primary" id="confirmAddMembersBtn" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Leave Group Modal -->
+  <div class="modal-backdrop" id="leaveGroupModal">
+    <div class="modal-card">
+      <div class="modal-title">确认退群</div>
+      <div class="modal-desc" id="leaveGroupDesc">退群后将不再收到该群消息。</div>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="cancelLeaveGroupBtn" type="button">取消</button>
+        <button class="btn-danger" id="confirmLeaveGroupBtn" type="button" style="width:auto;">确认退群</button>
+      </div>
+    </div>
+  </div>
+
+  
+  <script src="js/app.js"></script>
+</body>
+</html>
