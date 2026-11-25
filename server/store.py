@@ -9,7 +9,7 @@ import hmac
 import os
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +90,26 @@ class GroupNotFoundError(StoreError):
 class NotMemberError(StoreError):
     code = "NOT_MEMBER"
     msg = "你不是这个群聊的成员。"
+
+
+class MessageNotFoundError(StoreError):
+    code = "MSG_NOT_FOUND"
+    msg = "消息不存在。"
+
+
+class NotSenderError(StoreError):
+    code = "NOT_MESSAGE_SENDER"
+    msg = "只能撤回自己发送的消息。"
+
+
+class AlreadyRecalledError(StoreError):
+    code = "ALREADY_RECALLED"
+    msg = "这条消息已经撤回过了。"
+
+
+class RecallExpiredError(StoreError):
+    code = "RECALL_EXPIRED"
+    msg = "消息已发出超过 2 分钟，无法撤回。"
 
 
 def _hash_password(password: str, salt: bytes) -> bytes:
@@ -322,6 +342,42 @@ class Store:
             "ts": str(row[4]),
             "recalled": bool(row[5]),
         }
+
+    def recall_message(
+        self, group_id: int, msg_id: int, username: str, window_seconds: int
+    ) -> dict[str, Any]:
+        """撤回一条消息：只有发送者本人在时限内可以撤回。
+
+        成功时把内容清空并标记为已撤回（原文不再保留），返回撤回后的
+        消息字段。群不存在抛 GroupNotFoundError，非成员抛 NotMemberError，
+        消息不存在抛 MessageNotFoundError，不是自己发的抛 NotSenderError，
+        已经撤回过抛 AlreadyRecalledError，超过时限抛 RecallExpiredError。
+        """
+        self.assert_group_member(group_id, username)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                " WHERE msg_id = ? AND group_id = ?",
+                (msg_id, group_id),
+            ).fetchone()
+            if row is None:
+                raise MessageNotFoundError()
+            msg = self._row_to_msg(row)
+            if msg["sender"] != username:
+                raise NotSenderError()
+            if msg["recalled"]:
+                raise AlreadyRecalledError()
+            sent_at = datetime.fromisoformat(msg["ts"])
+            if datetime.now(UTC) - sent_at > timedelta(seconds=window_seconds):
+                raise RecallExpiredError()
+            self._conn.execute(
+                "UPDATE messages SET text = '', recalled = 1 WHERE msg_id = ?",
+                (msg_id,),
+            )
+            self._conn.commit()
+        msg["text"] = ""
+        msg["recalled"] = True
+        return msg
 
     def member_names(self, group_id: int) -> list[str]:
         """一个群的全部成员用户名，按加入顺序。"""
