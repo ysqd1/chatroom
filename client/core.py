@@ -1,6 +1,6 @@
 """客户端核心：持有 TCP socket，负责连接、重连、心跳和请求与应答的对应。
 
-- 请求用 request() 发出，带自增 ref，阻塞等待对应的 ACK 或 ERROR。
+- 请求用 request() 发出，带自增 ref，阻塞等待对应的 ACK、SEARCH_RESULT 或 ERROR。
 - 心跳每 heartbeat_interval 秒发一次 PING，连续三次没收到任何帧就断开重连。
 - 连接断开且保存了登录凭据时，每 RECONNECT_INTERVAL 秒重试一次，
   连上后自动重新登录；用户点“恢复连接”时立即重试一次，不打乱节奏。
@@ -121,7 +121,7 @@ class ChatClient:
         fields: dict[str, Any] | None = None,
         timeout: float = REQUEST_TIMEOUT,
     ) -> dict[str, Any]:
-        """发一个请求并等对应的 ACK 或 ERROR。
+        """发一个请求并等对应的 ACK、SEARCH_RESULT 或 ERROR。
 
         返回 {"ok": True, "data": ...} 或 {"ok": False, "code": ..., "msg": ...}。
         """
@@ -292,7 +292,8 @@ class ChatClient:
     def _handle_frame(self, frame: dict[str, Any]) -> None:
         self._frames_since_ping += 1
         frame_type = frame.get("type")
-        if "ref" in frame and frame_type in ("ACK", "ERROR", "PONG"):
+        # SEARCH 的成功应答是 SEARCH_RESULT，失败时才是 ERROR
+        if "ref" in frame and frame_type in ("ACK", "ERROR", "PONG", "SEARCH_RESULT"):
             self._resolve(frame)
             return
         if frame_type == "PONG":
