@@ -1,13 +1,33 @@
-"""服务器主模块：启动、监听、连接登记和在线用户表。"""
+"""服务器主模块：启动、监听、连接登记、在线用户表和聊天列表推送。"""
 
 import socket
 import threading
+from typing import Any
 
 from server.config import Config
 from server.connection import Connection
 from server.handlers import dispatch_message as _dispatch
 from server.log import log
 from server.store import Store
+
+AGENT_NAME = "Agent"
+
+
+def preview_text(viewer: str, msg: dict[str, Any]) -> str:
+    """聊天列表里最后一条消息的预览，规则按 spec。
+
+    自己发的带“我: ”前缀，别人发的带“用户名: ”，Agent 发的带
+    “Agent: ”，系统提示显示原文，已撤回的显示撤回说明。
+    """
+    if msg["recalled"]:
+        who = "我" if msg["sender"] == viewer else msg["sender"]
+        return f"{who}撤回了一条消息"
+    if msg["kind"] == "notice":
+        return msg["text"]
+    if msg["kind"] == "agent" or msg["sender"] == AGENT_NAME:
+        return "Agent: " + " ".join(msg["text"].split())
+    prefix = "我: " if msg["sender"] == viewer else f"{msg['sender']}: "
+    return prefix + " ".join(msg["text"].split())
 
 
 class ChatServer:
@@ -99,6 +119,55 @@ class ChatServer:
     def online_names(self) -> list[str]:
         with self._table_lock:
             return list(self._online.keys())
+
+    def deliver_to_users(self, usernames: list[str], frame: dict) -> None:
+        """把一帧发给名单里当前在线的用户，不在线的跳过。"""
+        with self._table_lock:
+            conns = [self._online[name] for name in usernames if name in self._online]
+        for conn in conns:
+            conn.send_frame(frame)
+
+    def chat_list_for(self, username: str) -> list[dict]:
+        """组装一个用户的聊天列表，按最近一条消息从新到旧排序。
+
+        列表只包含至少有一条消息的聊天；每个聊天带除自己以外的成员、
+        未读数、已读位置和最后一条消息的预览。
+        """
+        entries: list[tuple[int, dict]] = []
+        for group_id in self.store.user_group_ids(username):
+            last = self.store.last_message(group_id)
+            if last is None:
+                continue
+            info = self.store.group_info(group_id)
+            if info is None:
+                continue
+            members = self.store.member_names(group_id)
+            entries.append(
+                (
+                    last["msg_id"],
+                    {
+                        "group_id": group_id,
+                        "name": info["name"],
+                        "is_private": info["is_private"],
+                        "members": [name for name in members if name != username],
+                        "unread": 0,
+                        "last_read_msg_id": self.store.last_read_msg_id(
+                            group_id, username
+                        ),
+                        "last_preview": preview_text(username, last),
+                        "last_ts": last["ts"],
+                    },
+                )
+            )
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        return [chat for _, chat in entries]
+
+    def push_chats(self, usernames: list[str]) -> None:
+        """向名单里的在线成员推送各自的聊天列表（GROUPS）。"""
+        for name in dict.fromkeys(usernames):
+            self.deliver_to_users(
+                [name], {"type": "GROUPS", "chats": self.chat_list_for(name)}
+            )
 
     def broadcast_users(self) -> None:
         """向所有在线连接推送最新的在线用户列表。"""

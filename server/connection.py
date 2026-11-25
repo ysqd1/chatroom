@@ -7,6 +7,7 @@
 
 import queue
 import socket
+import sqlite3
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,7 @@ from protocol import (
     FrameTooLargeError,
     encode_frame,
 )
+from server.log import log
 
 if TYPE_CHECKING:
     from server.app import ChatServer
@@ -76,7 +78,17 @@ class Connection:
                     self.close()
                     return
                 for frame in self._decoder.feed(data):
-                    self.server.dispatch_message(frame, self)
+                    try:
+                        self.server.dispatch_message(frame, self)
+                    except sqlite3.Error as exc:
+                        # 服务器正在关闭，数据层已经停了：记一行日志并断开
+                        # 这条连接，读线程不带着异常死掉。
+                        self.close_reason = "服务器正在关闭"
+                        log(
+                            f"连接 {self.addr[0]}:{self.addr[1]} 处理消息时数据层已关闭：{exc}"
+                        )
+                        self.close()
+                        return
         except FrameTooLargeError:
             self.close_reason = "帧长度超过上限"
             self.send_error("FRAME_TOO_LARGE", "帧长度超过上限，连接已关闭。")

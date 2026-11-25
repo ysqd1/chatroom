@@ -53,8 +53,12 @@ class Bridge:
             "connected": False,
             "addr": "",
         }
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        _Handler.bridge = self
+        # 最近一次 GROUPS 推送：页面刷新后新的事件流订阅者靠它恢复聊天列表
+        self._last_chats: dict[str, Any] | None = None
+        self._server = _BridgeHTTPServer(("127.0.0.1", 0), _Handler)
+        # 网桥实例挂在服务器对象上，而不是处理类上：同一个进程里起多个
+        # 网桥时（例如测试），请求各自找到自己的网桥，不会串到别家。
+        self._server.bridge = self
         self.port = int(self._server.server_address[1])
 
     @property
@@ -86,6 +90,8 @@ class Bridge:
     def publish(self, event: dict[str, Any]) -> None:
         if event.get("type") == "CONN":
             self._last_state = event
+        elif event.get("type") == "GROUPS":
+            self._last_chats = event
         with self._clients_lock:
             clients = list(self._clients)
         for client in clients:
@@ -93,6 +99,8 @@ class Bridge:
 
     def register(self, client: _SseClient) -> None:
         client.publish(dict(self._last_state))
+        if self._last_chats is not None:
+            client.publish(dict(self._last_chats))
         with self._clients_lock:
             self._clients.add(client)
 
@@ -101,8 +109,14 @@ class Bridge:
             self._clients.discard(client)
 
 
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    """带网桥引用的 HTTP 服务器，处理器经 self.server.bridge 找到自己的网桥。"""
+
+    bridge: "Bridge"
+
+
 class _Handler(BaseHTTPRequestHandler):
-    bridge: Bridge
+    server: _BridgeHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -117,9 +131,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             self._send_json(
                 {
-                    "connected": self.bridge.core.connected,
-                    "username": self.bridge.core.username,
-                    "addr": f"{self.bridge.core.host}:{self.bridge.core.port}",
+                    "connected": self.server.bridge.core.connected,
+                    "username": self.server.bridge.core.username,
+                    "addr": f"{self.server.bridge.core.host}:{self.server.bridge.core.port}",
                 }
             )
             return
@@ -131,12 +145,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_request()
             return
         if path == "/api/logout":
-            self.bridge.core.logout()
+            self.server.bridge.core.logout()
             self._send_json({"ok": True})
             return
         if path == "/api/reconnect":
             # 断线横幅上的“恢复连接”：让客户端核心立即重试一次
-            self.bridge.core.request_reconnect()
+            self.server.bridge.core.request_reconnect()
             self._send_json({"ok": True})
             return
         self._send_json(
@@ -148,8 +162,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         if path in ("", "/"):
             path = "/index.html"
-        candidate = (self.bridge.web_dir / path.lstrip("/")).resolve()
-        web_root = self.bridge.web_dir.resolve()
+        candidate = (self.server.bridge.web_dir / path.lstrip("/")).resolve()
+        web_root = self.server.bridge.web_dir.resolve()
         if not candidate.is_file() or web_root not in candidate.parents:
             self._send_json(
                 {"ok": False, "code": "NOT_FOUND", "msg": "页面不存在。"}, status=404
@@ -183,20 +197,20 @@ class _Handler(BaseHTTPRequestHandler):
                 {"ok": False, "code": "BAD_REQUEST", "msg": "缺少 type 字段。"}
             )
             return
-        result = self.bridge.core.request(msg_type, payload)
+        result = self.server.bridge.core.request(msg_type, payload)
         if msg_type == "LOGIN" and result.get("ok"):
             data = result.get("data", {})
             username = data.get("user", {}).get("username")
             password = payload.get("password")
             if isinstance(username, str) and isinstance(password, str):
-                self.bridge.core.note_login_success(username, password)
+                self.server.bridge.core.note_login_success(username, password)
         self._send_json(result)
 
     # --- 事件流 ---
 
     def _serve_events(self) -> None:
         client = _SseClient()
-        self.bridge.register(client)
+        self.server.bridge.register(client)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -218,7 +232,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            self.bridge.unregister(client)
+            self.server.bridge.unregister(client)
 
     # --- 应答 ---
 

@@ -4,6 +4,7 @@
 code 和给用户看的中文 msg）。请求里的 ref 原样带回。
 """
 
+import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -14,8 +15,20 @@ if TYPE_CHECKING:
     from server.connection import Connection
 
 MAX_USERNAME_LEN = 20
+MAX_GROUP_NAME_LEN = 30
+MAX_MESSAGE_LEN = 2000
+DEFAULT_HISTORY_LIMIT = 50
+MAX_HISTORY_LIMIT = 100
+MAX_HISTORY_BATCH_BYTES = 512 * 1024
 
 KICK_REASON = "账号在别处登录，当前连接已断开。请重新登录。"
+
+
+def message_frame(group_id: int, msg: dict[str, Any]) -> dict[str, Any]:
+    """把一条数据库消息包成 MSG 帧，投递和拉记录共用同样的字段。"""
+    frame: dict[str, Any] = {"type": "MSG", "group_id": group_id}
+    frame.update(msg)
+    return frame
 
 
 def dispatch_message(
@@ -86,10 +99,12 @@ def _handle_login(
             "ref": ref,
             "user": {"username": username},
             "online": server.online_names(),
-            "chats": [],
+            "chats": server.chat_list_for(username),
         }
     )
     server.broadcast_users()
+    # 登录时的聊天列表也以 GROUPS 推送一份，断线重连后的页面靠它恢复
+    server.push_chats([username])
 
 
 def _handle_logout(
@@ -121,7 +136,130 @@ def _handle_list_users(
     ref = msg.get("ref")
     if not _require_login(conn, ref):
         return
-    conn.send_frame({"type": "ACK", "ref": ref, "online": server.online_names()})
+    online = server.online_names()
+    users = [
+        {"username": name, "online": name in online}
+        for name in server.store.all_usernames()
+    ]
+    conn.send_frame({"type": "ACK", "ref": ref, "online": online, "users": users})
+
+
+def _handle_create_group(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    creator = conn.username
+    assert creator is not None
+    name = msg.get("name")
+    members = msg.get("members")
+    if not isinstance(name, str) or not 1 <= len(name) <= MAX_GROUP_NAME_LEN:
+        conn.send_error("INVALID_INPUT", "群聊名称长度需在 1 到 30 个字符之间。", ref)
+        return
+    if (
+        not isinstance(members, list)
+        or not all(isinstance(member, str) for member in members)
+        or len(members) < 2
+    ):
+        conn.send_error("INVALID_INPUT", "建群至少需要选择 2 名其他用户。", ref)
+        return
+    # 成员按勾选名单取，去掉重复和自己之后仍要至少两个人
+    others = [
+        member
+        for member in dict.fromkeys(members)
+        if isinstance(member, str) and member != creator
+    ]
+    if len(others) < 2:
+        conn.send_error("INVALID_INPUT", "建群至少需要选择 2 名其他用户。", ref)
+        return
+    try:
+        group_id = server.store.create_group(name, [creator, *others])
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{creator} 创建了群聊「{name}」"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id, "name": name})
+    members = [creator, *others]
+    server.deliver_to_users(members, message_frame(group_id, notice))
+    # 群一建出来就在所有成员的聊天列表里
+    server.push_chats(members)
+
+
+def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    sender = conn.username
+    assert sender is not None
+    group_id = msg.get("group_id")
+    text = msg.get("text")
+    if not isinstance(group_id, int) or isinstance(group_id, bool):
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    if not isinstance(text, str) or not 1 <= len(text) <= MAX_MESSAGE_LEN:
+        conn.send_error("INVALID_INPUT", "消息长度需在 1 到 2000 个字符之间。", ref)
+        return
+    try:
+        server.store.assert_group_member(group_id, sender)
+        saved = server.store.post_message(group_id, sender, "text", text)
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame(
+        {"type": "ACK", "ref": ref, "msg_id": saved["msg_id"], "ts": saved["ts"]}
+    )
+    members = server.store.member_names(group_id)
+    server.deliver_to_users(members, message_frame(group_id, saved))
+    server.push_chats(members)
+
+
+def _int_or_none(value: Any) -> int | None:
+    """把请求里的编号字段转成 int；缺失、布尔或类型不对时返回 None。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _handle_get_history(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    limit = _int_or_none(msg.get("limit"))
+    if limit is None or limit <= 0:
+        limit = DEFAULT_HISTORY_LIMIT
+    limit = min(limit, MAX_HISTORY_LIMIT)
+    try:
+        rows = server.store.history(
+            group_id,
+            username,
+            _int_or_none(msg.get("after")),
+            _int_or_none(msg.get("before")),
+            limit,
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    # 一批正文不超过 512 KiB：装不下的留给下一次请求
+    batch: list[dict[str, Any]] = []
+    total = 2  # JSON 列表的括号
+    for row in rows:
+        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 1
+        if batch and total + size > MAX_HISTORY_BATCH_BYTES:
+            break
+        batch.append(row)
+        total += size
+    conn.send_frame({"type": "ACK", "ref": ref, "messages": batch})
 
 
 _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None]] = {
@@ -130,4 +268,7 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "LOGOUT": _handle_logout,
     "PING": _handle_ping,
     "LIST_USERS": _handle_list_users,
+    "CREATE_GROUP": _handle_create_group,
+    "SEND": _handle_send,
+    "GET_HISTORY": _handle_get_history,
 }

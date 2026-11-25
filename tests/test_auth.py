@@ -14,7 +14,7 @@ def register(client: FrameClient, username: str, password: str = "pw-123456") ->
 
 
 def login(client: FrameClient, username: str, password: str = "pw-123456") -> dict:
-    """登录并消费登录成功后紧跟的 USERS 推送，返回登录 ACK。"""
+    """登录并消费登录成功后紧跟的 USERS 和 GROUPS 推送，返回登录 ACK。"""
     client.send_frame(
         {"type": "LOGIN", "username": username, "password": password, "ref": 2}
     )
@@ -22,6 +22,7 @@ def login(client: FrameClient, username: str, password: str = "pw-123456") -> di
     assert result["type"] == "ACK", f"登录应成功，实际收到 {result}"
     pushed = client.recv_until(lambda frame: frame["type"] == "USERS")
     assert username in pushed["online"], f"在线列表里应有自己，实际 {pushed}"
+    client.recv_until(lambda frame: frame["type"] == "GROUPS")
     return result
 
 

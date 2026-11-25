@@ -11,6 +11,7 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 AGENT_NAME = "Agent"
 PBKDF2_ITERATIONS = 100_000
@@ -73,6 +74,24 @@ class LoginFailedError(StoreError):
     msg = "用户名不存在或密码错误。"
 
 
+class UserNotFoundError(StoreError):
+    code = "USER_NOT_FOUND"
+
+    def __init__(self, username: str) -> None:
+        self.msg = f"用户「{username}」不存在。"
+        super().__init__(self.msg)
+
+
+class GroupNotFoundError(StoreError):
+    code = "GROUP_NOT_FOUND"
+    msg = "群聊不存在。"
+
+
+class NotMemberError(StoreError):
+    code = "NOT_MEMBER"
+    msg = "你不是这个群聊的成员。"
+
+
 def _hash_password(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
@@ -132,3 +151,194 @@ class Store:
         digest = _hash_password(password, bytes.fromhex(row[1]))
         if not hmac.compare_digest(digest.hex(), row[0]):
             raise LoginFailedError()
+
+    # --- 群聊与消息 ---
+
+    def create_group(self, name: str, member_names: list[str]) -> int:
+        """建一个群，把列出的用户都加为成员，返回群聊编号。
+
+        用户名不存在的成员抛 UserNotFoundError，一个群都不会建；
+        Agent 是每个聊天的虚拟成员，不占成员行，列表里出现时直接跳过。
+        """
+        with self._lock:
+            user_ids: list[int] = []
+            for member in dict.fromkeys(member_names):
+                row = self._conn.execute(
+                    "SELECT user_id, is_agent FROM users WHERE username = ?",
+                    (member,),
+                ).fetchone()
+                if row is None:
+                    raise UserNotFoundError(member)
+                if not row[1]:
+                    user_ids.append(int(row[0]))
+            now = _now()
+            cursor = self._conn.execute(
+                "INSERT INTO groups(name, is_private, created_at) VALUES(?, 0, ?)",
+                (name, now),
+            )
+            lastrowid = cursor.lastrowid
+            assert lastrowid is not None
+            group_id = int(lastrowid)
+            self._conn.executemany(
+                "INSERT INTO members(group_id, user_id, joined_at, last_read_msg_id)"
+                " VALUES(?, ?, ?, 0)",
+                [(group_id, user_id, now) for user_id in user_ids],
+            )
+            self._conn.commit()
+            return group_id
+
+    def post_message(
+        self, group_id: int, sender: str, kind: str, text: str
+    ) -> dict[str, Any]:
+        """把一条消息存进数据库，返回带完整字段的消息。"""
+        ts = _now()
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO messages(group_id, sender, kind, text, ts, recalled)"
+                " VALUES(?, ?, ?, ?, ?, 0)",
+                (group_id, sender, kind, text, ts),
+            )
+            lastrowid = cursor.lastrowid
+            assert lastrowid is not None
+            msg_id = int(lastrowid)
+            self._conn.commit()
+        return {
+            "msg_id": msg_id,
+            "sender": sender,
+            "sender_name": sender,
+            "kind": kind,
+            "text": text,
+            "ts": ts,
+            "recalled": False,
+        }
+
+    def assert_group_member(self, group_id: int, username: str) -> None:
+        """群不存在抛 GroupNotFoundError，不是成员抛 NotMemberError。"""
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM groups WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            if exists is None:
+                raise GroupNotFoundError()
+            row = self._conn.execute(
+                "SELECT 1 FROM members WHERE group_id = ? AND user_id ="
+                " (SELECT user_id FROM users WHERE username = ?)",
+                (group_id, username),
+            ).fetchone()
+        if row is None:
+            raise NotMemberError()
+
+    def history(
+        self,
+        group_id: int,
+        username: str,
+        after: int | None,
+        before: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """拉一个群的一页聊天记录，按时间正序返回，只给成员看。
+
+        带 after 取编号大于它的消息；带 before 取编号小于它的最后 limit
+        条（向上翻页）；都不带取最近的 limit 条。
+        """
+        self.assert_group_member(group_id, username)
+        with self._lock:
+            if after is not None:
+                rows = self._conn.execute(
+                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    " WHERE group_id = ? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?",
+                    (group_id, after, limit),
+                ).fetchall()
+            elif before is not None:
+                rows = self._conn.execute(
+                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    " WHERE group_id = ? AND msg_id < ? ORDER BY msg_id DESC LIMIT ?",
+                    (group_id, before, limit),
+                ).fetchall()
+                rows.reverse()
+            else:
+                rows = self._conn.execute(
+                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    " WHERE group_id = ? ORDER BY msg_id DESC LIMIT ?",
+                    (group_id, limit),
+                ).fetchall()
+                rows.reverse()
+        return [self._row_to_msg(row) for row in rows]
+
+    @staticmethod
+    def _row_to_msg(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "msg_id": int(row[0]),
+            "sender": str(row[1]),
+            "sender_name": str(row[1]),
+            "kind": str(row[2]),
+            "text": str(row[3]),
+            "ts": str(row[4]),
+            "recalled": bool(row[5]),
+        }
+
+    def member_names(self, group_id: int) -> list[str]:
+        """一个群的全部成员用户名，按加入顺序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT users.username FROM members"
+                " JOIN users ON users.user_id = members.user_id"
+                " WHERE members.group_id = ? ORDER BY members.joined_at, users.user_id",
+                (group_id,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def group_info(self, group_id: int) -> dict[str, Any] | None:
+        """群聊的编号、名称和是否私聊；群不存在时返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT group_id, name, is_private FROM groups WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "group_id": int(row[0]),
+            "name": str(row[1]),
+            "is_private": bool(row[2]),
+        }
+
+    def user_group_ids(self, username: str) -> list[int]:
+        """用户参加的全部群聊编号，按加入顺序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT members.group_id FROM members"
+                " JOIN users ON users.user_id = members.user_id"
+                " WHERE users.username = ? ORDER BY members.joined_at, members.group_id",
+                (username,),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def last_message(self, group_id: int) -> dict[str, Any] | None:
+        """群里最新的一条消息，群里还没有消息时返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                " WHERE group_id = ? ORDER BY msg_id DESC LIMIT 1",
+                (group_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_msg(row)
+
+    def last_read_msg_id(self, group_id: int, username: str) -> int:
+        """用户在一个群里的已读位置；不是成员或还没有读过时是 0。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT members.last_read_msg_id FROM members"
+                " JOIN users ON users.user_id = members.user_id"
+                " WHERE members.group_id = ? AND users.username = ?",
+                (group_id, username),
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def all_usernames(self) -> list[str]:
+        """全部注册用户的用户名（不含 Agent），按注册顺序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username FROM users WHERE is_agent = 0 ORDER BY user_id"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
