@@ -1,0 +1,23 @@
+# 含有 api_key，不纳入版本管理
+config.json
+
+# Python 运行时产物和检查工具的缓存
+__pycache__/
+*.pyc
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# 运行时数据
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+
+# Office 临时文件
+~$*
+
+# 操作系统
+Thumbs.db
+desktop.ini
