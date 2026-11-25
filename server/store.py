@@ -118,6 +118,11 @@ class NotSenderError(StoreError):
     msg = "只能撤回自己发送的消息。"
 
 
+class AlreadyMemberError(StoreError):
+    code = "ALREADY_MEMBER"
+    msg = "你已经是这个群聊的成员。"
+
+
 class AlreadyRecalledError(StoreError):
     code = "ALREADY_RECALLED"
     msg = "这条消息已经撤回过了。"
@@ -546,6 +551,143 @@ class Store:
                 (group_id, join_after, _ascii_lower(keyword), limit),
             ).fetchall()
         return [self._row_to_msg(row) for row in rows]
+
+    def join_group(self, group_id: int, username: str) -> str:
+        """自己进群：加成员行，返回群名（给 ACK 和界面提示用）。
+
+        群不存在、或者群里已经一个成员都不剩（最后一人退群后的群对外
+        就等于没了）抛 GroupNotFoundError，私聊抛 PrivateGroupError，
+        已是成员抛 AlreadyMemberError。自己进群和被拉进来一样，从加入
+        之后才能看到消息：成员行记下加入时群里已有的最大消息编号。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT name, is_private FROM groups WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            if row is None:
+                raise GroupNotFoundError()
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM members WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            if count is None or not count[0]:
+                raise GroupNotFoundError()
+            if row[1]:
+                raise PrivateGroupError("进群")
+            user = self._conn.execute(
+                "SELECT user_id FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            assert user is not None  # 发请求的人一定已登录
+            user_id = int(user[0])
+            inside = self._conn.execute(
+                "SELECT 1 FROM members WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).fetchone()
+            if inside is not None:
+                raise AlreadyMemberError()
+            last = self._conn.execute(
+                "SELECT MAX(msg_id) FROM messages WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            join_after = int(last[0]) if last is not None and last[0] else 0
+            self._conn.execute(
+                "INSERT INTO members(group_id, user_id, joined_at, last_read_msg_id,"
+                " join_after_msg_id) VALUES(?, ?, ?, 0, ?)",
+                (group_id, user_id, _now(), join_after),
+            )
+            self._conn.commit()
+        return str(row[0])
+
+    def search_global(self, username: str, keyword: str, limit: int) -> dict[str, Any]:
+        """全局搜索，返回 messages、groups、users 三段结果。
+
+        消息在用户参加的全部聊天的可见记录里找（加入前的不算，已撤回
+        的和系统提示不算），按时间倒序、带所在聊天的显示名称；群聊段是
+        名称匹配的非私聊群，带人数和请求者是否已是成员，最后一个成员
+        退群后的群不再出现；用户段是名称匹配的注册用户，不含请求者自己
+        和 Agent。三段各有一个条数上限，英文字母不区分大小写。
+        """
+        lowered = _ascii_lower(keyword)
+        with self._lock:
+            user = self._conn.execute(
+                "SELECT user_id FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            assert user is not None  # 发请求的人一定已登录
+            user_id = int(user[0])
+
+            # 消息段：成员行的 join_after_msg_id 就是可见记录的下界
+            rows = self._conn.execute(
+                "SELECT m.group_id, m.msg_id, m.sender, m.kind, m.text, m.ts,"
+                " m.recalled FROM messages m"
+                " JOIN members me ON me.group_id = m.group_id AND me.user_id = ?"
+                " WHERE m.msg_id > me.join_after_msg_id AND m.recalled = 0"
+                "   AND m.kind != 'notice'"
+                "   AND INSTR(LOWER(m.text), ?) > 0"
+                " ORDER BY m.msg_id DESC LIMIT ?",
+                (user_id, lowered, limit),
+            ).fetchall()
+            # 所在聊天的显示名称：私聊对每个人显示的都是对方的名字
+            chat_names: dict[int, str] = {}
+            messages: list[dict[str, Any]] = []
+            for row in rows:
+                group_id = int(row[0])
+                if group_id not in chat_names:
+                    chat_names[group_id] = self._chat_display_name_locked(
+                        group_id, user_id
+                    )
+                message = self._row_to_msg(row[1:])
+                message["group_id"] = group_id
+                message["chat_name"] = chat_names[group_id]
+                messages.append(message)
+
+            # 群聊段：名称匹配、还有成员的非私聊群
+            group_rows = self._conn.execute(
+                "SELECT g.group_id, g.name,"
+                " (SELECT COUNT(*) FROM members WHERE group_id = g.group_id),"
+                " EXISTS(SELECT 1 FROM members WHERE group_id = g.group_id"
+                "   AND user_id = ?)"
+                " FROM groups g"
+                " WHERE g.is_private = 0"
+                "   AND (SELECT COUNT(*) FROM members WHERE group_id = g.group_id) > 0"
+                "   AND INSTR(LOWER(g.name), ?) > 0"
+                " ORDER BY g.group_id LIMIT ?",
+                (user_id, lowered, limit),
+            ).fetchall()
+            groups = [
+                {
+                    "group_id": int(row[0]),
+                    "name": str(row[1]),
+                    "member_count": int(row[2]),
+                    "is_member": bool(row[3]),
+                }
+                for row in group_rows
+            ]
+
+            # 用户段：注册用户里按名称找，自己和 Agent 都不算
+            user_rows = self._conn.execute(
+                "SELECT username FROM users"
+                " WHERE is_agent = 0 AND user_id != ?"
+                "   AND INSTR(LOWER(username), ?) > 0"
+                " ORDER BY user_id LIMIT ?",
+                (user_id, lowered, limit),
+            ).fetchall()
+            users = [{"username": str(row[0])} for row in user_rows]
+        return {"messages": messages, "groups": groups, "users": users}
+
+    def _chat_display_name_locked(self, group_id: int, user_id: int) -> str:
+        """锁内取一个聊天对 user_id 显示的名称；私聊用对方的名字。"""
+        row = self._conn.execute(
+            "SELECT name, is_private FROM groups WHERE group_id = ?", (group_id,)
+        ).fetchone()
+        assert row is not None  # 消息一定属于存在的群
+        if not row[1]:
+            return str(row[0])
+        other = self._conn.execute(
+            "SELECT users.username FROM members"
+            " JOIN users ON users.user_id = members.user_id"
+            " WHERE members.group_id = ? AND members.user_id != ?"
+            " ORDER BY members.joined_at, users.user_id LIMIT 1",
+            (group_id, user_id),
+        ).fetchone()
+        return str(other[0]) if other is not None else str(row[0])
 
     def member_names(self, group_id: int) -> list[str]:
         """一个群的全部成员用户名，按加入顺序。"""
