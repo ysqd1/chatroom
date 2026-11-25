@@ -17,9 +17,12 @@ if TYPE_CHECKING:
 MAX_USERNAME_LEN = 20
 MAX_GROUP_NAME_LEN = 30
 MAX_MESSAGE_LEN = 2000
+MAX_KEYWORD_LEN = 50
 DEFAULT_HISTORY_LIMIT = 50
 MAX_HISTORY_LIMIT = 100
 MAX_HISTORY_BATCH_BYTES = 512 * 1024
+DEFAULT_SEARCH_LIMIT = 50
+MAX_SEARCH_LIMIT = 100
 
 KICK_REASON = "账号在别处登录，当前连接已断开。请重新登录。"
 
@@ -297,6 +300,50 @@ def _handle_get_history(
     conn.send_frame({"type": "ACK", "ref": ref, "messages": batch})
 
 
+def _handle_search(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    # 聊天内搜索（scope=chat）；全局搜索（scope=global）是后面的票
+    if msg.get("scope") != "chat":
+        conn.send_error("INVALID_INPUT", "搜索范围不正确。", ref)
+        return
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    keyword = msg.get("keyword")
+    if not isinstance(keyword, str) or not keyword:
+        conn.send_error("INVALID_INPUT", "请输入搜索关键词。", ref)
+        return
+    if len(keyword) > MAX_KEYWORD_LEN:
+        conn.send_error("INVALID_INPUT", "搜索关键词最长 50 个字符。", ref)
+        return
+    limit = _int_or_none(msg.get("limit"))
+    if limit is None or limit <= 0:
+        limit = DEFAULT_SEARCH_LIMIT
+    limit = min(limit, MAX_SEARCH_LIMIT)
+    try:
+        messages = server.store.search_messages(group_id, username, keyword, limit)
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    # groups/users 属于全局搜索的应答字段，聊天内搜索恒为空
+    conn.send_frame(
+        {
+            "type": "SEARCH_RESULT",
+            "ref": ref,
+            "messages": messages,
+            "groups": [],
+            "users": [],
+        }
+    )
+
+
 _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None]] = {
     "REGISTER": _handle_register,
     "LOGIN": _handle_login,
@@ -306,5 +353,6 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "CREATE_GROUP": _handle_create_group,
     "SEND": _handle_send,
     "RECALL": _handle_recall,
+    "SEARCH": _handle_search,
     "GET_HISTORY": _handle_get_history,
 }

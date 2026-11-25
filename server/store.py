@@ -118,6 +118,11 @@ def _hash_password(password: str, salt: bytes) -> bytes:
     )
 
 
+def _ascii_lower(text: str) -> str:
+    """只折叠英文字母的大小写（spec 只要求英文不区分大小写），其余原样保留。"""
+    return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in text)
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -332,6 +337,26 @@ class Store:
         msg["text"] = ""
         msg["recalled"] = True
         return msg
+
+    def search_messages(
+        self, group_id: int, username: str, keyword: str, limit: int
+    ) -> list[dict[str, Any]]:
+        """聊天内搜索：在一个聊天的可见记录里按关键词找消息，按时间倒序。
+
+        子串匹配，英文字母不区分大小写；已撤回的消息和系统提示不出现在
+        结果里。群不存在抛 GroupNotFoundError，非成员抛 NotMemberError。
+        """
+        self.assert_group_member(group_id, username)
+        with self._lock:
+            # SQLite 的 LOWER 只折叠 ASCII 字母，和 _ascii_lower 一致
+            rows = self._conn.execute(
+                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                " WHERE group_id = ? AND recalled = 0 AND kind != 'notice'"
+                "   AND INSTR(LOWER(text), ?) > 0"
+                " ORDER BY msg_id DESC LIMIT ?",
+                (group_id, _ascii_lower(keyword), limit),
+            ).fetchall()
+        return [self._row_to_msg(row) for row in rows]
 
     def member_names(self, group_id: int) -> list[str]:
         """一个群的全部成员用户名，按加入顺序。"""

@@ -9,7 +9,11 @@
 // 工单（07）接上：撤回。自己发的消息悬停出现“撤回”，超过时限显示
 // “已超过 2 分钟”；点撤回发 RECALL，服务器推 RECALLED 后消息在所有人
 // 界面上替换成一行灰色小字，聊天列表预览由 GROUPS 推送更新。
-// 后面的票在这份脚本上继续接：私聊、成员管理、未读数、搜索、Agent。
+// 工单（08）接上：聊天内搜索。顶部按钮展开搜索条，关键词发给服务器的
+// SEARCH（scope=chat）；命中按“第几条 / 共几条”展示，上一条/下一条循环
+// 跳转，命中的消息在消息流里高亮、当前那条滚动到可见位置并闪一下，
+// 还没加载的命中先翻页加载出来再定位，关闭搜索条后高亮消失。
+// 后面的票在这份脚本上继续接：私聊、成员管理、未读数、全局搜索、Agent。
 (function () {
   "use strict";
 
@@ -33,6 +37,8 @@
     "reconnectBanner", "reconnectNowBtn",
     "chatHeader", "messagesViewport", "messagesColumn", "composerDock", "emptyChatState",
     "activeChatAvatar", "activeChatName", "activeChatMeta",
+    "toggleInChatSearchBtn", "inChatSearchBar", "inChatSearchInput", "inChatMatchCount",
+    "inChatPrevBtn", "inChatNextBtn", "closeInChatSearchBtn",
     "messageInput", "sendBtn", "charCounter", "insertAtAgentBtn",
     "profilePopover", "popoverUsername", "popoverConnState", "logoutBtn",
     "createGroupModal", "newGroupName", "createGroupMemberList", "selectedMemberCount",
@@ -56,6 +62,11 @@
     messages: {}, // 群编号 -> { list, ids, hasMore, loaded, loading }
     activeChatId: null,
     authMode: "login",
+    // 聊天内搜索：命中列表来自服务器的 SEARCH_RESULT，按时间倒序
+    inChatSearchOpen: false,
+    inChatSearchKeyword: "",
+    inChatMatchIds: [],
+    inChatMatchIndex: 0,
   };
 
   // --- 小工具 ---
@@ -74,6 +85,15 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // 先转义再把命中的关键词包上 <mark>，与参考稿的 highlightText 一致
+  function highlightText(text, keyword) {
+    var safe = escapeHtml(text);
+    if (!keyword) return safe;
+    var escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var re = new RegExp("(" + escapedKeyword + ")", "gi");
+    return safe.replace(re, '<mark class="hl">$1</mark>');
   }
 
   function formatTime(ts) {
@@ -258,6 +278,8 @@
     if (!getChat(chatId)) return;
     state.activeChatId = chatId;
     state.navTab = "chats";
+    // 换一个聊天，搜索条收起、上一次的高亮不再保留
+    clearInChatSearch();
     renderChrome();
     renderSidebar();
     var thread = threadFor(chatId);
@@ -558,13 +580,14 @@
 
   // --- 聊天窗口 ---
 
-  function renderChat(scrollToBottom) {
+  function renderChat(scrollToBottom, jumpMsgId) {
     var chat = getChat(state.activeChatId);
     if (!chat) {
       els.chatHeader.style.display = "none";
       els.activeChatAvatar.textContent = "";
       els.activeChatName.textContent = "";
       els.activeChatMeta.textContent = "";
+      els.inChatSearchBar.classList.add("hidden");
       els.messagesViewport.style.display = "none";
       els.composerDock.style.display = "none";
       els.emptyChatState.style.display = "flex";
@@ -575,6 +598,20 @@
     els.messagesViewport.style.display = "block";
     els.composerDock.style.display = "block";
     els.emptyChatState.style.display = "none";
+
+    els.inChatSearchBar.classList.toggle("hidden", !state.inChatSearchOpen);
+    els.toggleInChatSearchBtn.classList.toggle("active", state.inChatSearchOpen);
+    // “第几条 / 共几条”；没有结果时显示“0 条结果”
+    if (state.inChatMatchIds.length) {
+      els.inChatMatchCount.textContent =
+        state.inChatMatchIndex + 1 + " / " + state.inChatMatchIds.length;
+    } else {
+      els.inChatMatchCount.textContent = "0 条结果";
+    }
+    // 搜索条打开且有关键词时，命中的关键词在消息流里高亮
+    var searchKeyword = state.inChatSearchOpen
+      ? state.inChatSearchKeyword.trim()
+      : "";
 
     var displayName = chatDisplayName(chat);
     els.activeChatAvatar.textContent = String(displayName || "?").slice(0, 1);
@@ -626,7 +663,7 @@
         return;
       }
 
-      col.appendChild(buildMessageRow(m));
+      col.appendChild(buildMessageRow(m, searchKeyword));
     });
 
     // 悬停在自己发的消息上出现“撤回”，点了发 RECALL
@@ -637,12 +674,22 @@
       });
     });
 
-    if (scrollToBottom) {
+    if (jumpMsgId) {
+      // 定位命中的那条：滚动到可见位置并闪一下
+      var target = col.querySelector('[data-msg-id="' + jumpMsgId + '"]');
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("highlight-flash");
+        window.setTimeout(function () {
+          target.classList.remove("highlight-flash");
+        }, 1400);
+      }
+    } else if (scrollToBottom) {
       els.messagesViewport.scrollTop = els.messagesViewport.scrollHeight;
     }
   }
 
-  function buildMessageRow(m) {
+  function buildMessageRow(m, searchKeyword) {
     var isAgent = m.kind === "agent";
     var senderName = isAgent ? AGENT_NAME : m.sender;
     var senderOnline = state.users.indexOf(m.sender) !== -1;
@@ -680,7 +727,12 @@
 
     var text = document.createElement("div");
     text.className = "msg-text";
-    text.textContent = m.text;
+    if (searchKeyword && !isAgent) {
+      // 聊天内搜索时命中处高亮；内容先转义再包 <mark>
+      text.innerHTML = highlightText(m.text, searchKeyword);
+    } else {
+      text.textContent = m.text;
+    }
 
     var wrap = document.createElement("div");
     wrap.className = "msg-content-wrap";
@@ -724,6 +776,114 @@
         showToast(result.msg || "撤回失败。");
       }
     });
+  }
+
+  // --- 聊天内搜索 ---
+
+  // 输入停顿 300ms 才发 SEARCH，避免每个按键都打一次服务器；Enter 立即搜
+  var IN_CHAT_SEARCH_DEBOUNCE_MS = 300;
+  var inChatSearchTimer = null;
+
+  function clearInChatSearch() {
+    state.inChatSearchOpen = false;
+    state.inChatSearchKeyword = "";
+    els.inChatSearchInput.value = "";
+    state.inChatMatchIds = [];
+    state.inChatMatchIndex = 0;
+    if (inChatSearchTimer) {
+      window.clearTimeout(inChatSearchTimer);
+      inChatSearchTimer = null;
+    }
+  }
+
+  function requestInChatSearch() {
+    var chat = getChat(state.activeChatId);
+    var keyword = state.inChatSearchKeyword.trim();
+    if (!chat || !state.inChatSearchOpen || !keyword) {
+      // 关键词清空：去掉高亮，计数归零
+      state.inChatMatchIds = [];
+      state.inChatMatchIndex = 0;
+      renderChat(false);
+      return;
+    }
+    // 搜索由服务器执行，覆盖还没加载的旧消息；结果按时间倒序
+    apiRequest("SEARCH", {
+      scope: "chat",
+      group_id: chat.group_id,
+      keyword: keyword,
+    }).then(function (result) {
+      if (!result.ok) {
+        showToast(result.msg || "搜索失败。");
+        return;
+      }
+      // 快速输入时旧应答可能后到：只认当前聊天、当前关键词的结果
+      var currentChat = getChat(state.activeChatId);
+      var currentKeyword = state.inChatSearchKeyword.trim();
+      if (
+        !currentChat ||
+        !state.inChatSearchOpen ||
+        !currentKeyword ||
+        currentKeyword !== keyword ||
+        currentChat.group_id !== chat.group_id
+      ) {
+        return;
+      }
+      state.inChatMatchIds = (result.data.messages || []).map(function (m) {
+        return m.msg_id;
+      });
+      state.inChatMatchIndex = 0;
+      if (state.inChatMatchIds.length) {
+        locateMatch(state.inChatMatchIds[0]);
+      } else {
+        renderChat(false);
+      }
+    });
+  }
+
+  function locateMatch(msgId) {
+    var chatId = state.activeChatId;
+    if (!getChat(chatId)) return;
+    var thread = threadFor(chatId);
+    if (!thread.loaded) return; // 首页记录还在拉，等加载完成后再定位
+    if (thread.ids[msgId]) {
+      renderChat(false, msgId);
+      return;
+    }
+    if (!thread.hasMore || thread.loading) return;
+    // 命中的消息还没加载：继续向上翻页，把它拉出来再定位
+    thread.loading = true;
+    var oldest = thread.list.length ? thread.list[0].msg_id : null;
+    loadHistory(chatId, oldest, function (messages) {
+      thread.loading = false;
+      if (state.activeChatId !== chatId) return;
+      if (!messages.length) {
+        thread.hasMore = false;
+        renderChat(false);
+        return;
+      }
+      messages.reverse().forEach(function (m) {
+        if (!thread.ids[m.msg_id]) {
+          thread.ids[m.msg_id] = true;
+          thread.list.unshift(m);
+        }
+      });
+      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+      if (thread.ids[msgId]) {
+        renderChat(false, msgId);
+      } else if (thread.hasMore) {
+        locateMatch(msgId);
+      } else {
+        renderChat(false);
+      }
+    });
+  }
+
+  function stepInChatMatch(step) {
+    if (!state.inChatMatchIds.length) return;
+    var total = state.inChatMatchIds.length;
+    state.inChatMatchIndex =
+      (state.inChatMatchIndex + step + total) % total;
+    locateMatch(state.inChatMatchIds[state.inChatMatchIndex]);
   }
 
   function renderAll(scrollToBottom) {
@@ -979,6 +1139,64 @@
   });
 
   els.sendBtn.addEventListener("click", handleSendMessage);
+
+  // --- 聊天内搜索的事件 ---
+
+  els.toggleInChatSearchBtn.addEventListener("click", function () {
+    if (state.inChatSearchOpen) {
+      clearInChatSearch();
+      renderChat(false);
+      return;
+    }
+    state.inChatSearchOpen = true;
+    renderChat(false);
+    els.inChatSearchInput.focus();
+  });
+
+  els.closeInChatSearchBtn.addEventListener("click", function () {
+    clearInChatSearch();
+    renderChat(false);
+  });
+
+  els.inChatSearchInput.addEventListener("input", function (e) {
+    state.inChatSearchKeyword = e.target.value;
+    state.inChatMatchIndex = 0;
+    if (inChatSearchTimer) {
+      window.clearTimeout(inChatSearchTimer);
+      inChatSearchTimer = null;
+    }
+    if (!state.inChatSearchKeyword.trim()) {
+      state.inChatMatchIds = [];
+      renderChat(false);
+      return;
+    }
+    inChatSearchTimer = window.setTimeout(function () {
+      inChatSearchTimer = null;
+      requestInChatSearch();
+    }, IN_CHAT_SEARCH_DEBOUNCE_MS);
+  });
+
+  els.inChatSearchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (inChatSearchTimer) {
+        window.clearTimeout(inChatSearchTimer);
+        inChatSearchTimer = null;
+      }
+      requestInChatSearch();
+    } else if (e.key === "Escape") {
+      clearInChatSearch();
+      renderChat(false);
+    }
+  });
+
+  els.inChatPrevBtn.addEventListener("click", function () {
+    stepInChatMatch(-1);
+  });
+
+  els.inChatNextBtn.addEventListener("click", function () {
+    stepInChatMatch(1);
+  });
 
   els.messagesViewport.addEventListener("scroll", loadOlderMessages);
 
