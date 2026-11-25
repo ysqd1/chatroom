@@ -119,7 +119,7 @@
       }
       renderAll();
     } else if (type === "KICKED") {
-      resetSession();
+      resetLoginState();
       openAuthScreen("账号在别处登录，当前连接已断开。请重新登录。");
     }
   }
@@ -200,7 +200,7 @@
     renderAll();
   }
 
-  function resetSession() {
+  function resetLoginState() {
     state.loggedIn = false;
     state.currentUser = null;
     state.users = [];
@@ -212,7 +212,7 @@
     closePopovers();
     fetch("/api/logout", { method: "POST" })
       .then(function () {
-        resetSession();
+        resetLoginState();
         state.disconnected = true;
         openAuthScreen();
         showToast("已退出登录");
@@ -445,9 +445,8 @@
 
   els.reconnectNowBtn.addEventListener("click", function () {
     showToast("正在尝试恢复连接…");
-    apiRequest("PING", { t: Date.now() }).then(function (result) {
-      showToast(result.ok ? "连接正常。" : "仍未连上，正在自动重连…");
-    });
+    // 让客户端核心立即重连一次；连上后横幅会随 CONN 事件消失
+    fetch("/api/reconnect", { method: "POST" });
   });
 
   els.tabLogin.addEventListener("click", function () {

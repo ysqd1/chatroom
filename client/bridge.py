@@ -134,6 +134,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.bridge.core.logout()
             self._send_json({"ok": True})
             return
+        if path == "/api/reconnect":
+            # 断线横幅上的“恢复连接”：让客户端核心立即重试一次
+            self.bridge.core.request_reconnect()
+            self._send_json({"ok": True})
+            return
         self._send_json(
             {"ok": False, "code": "NOT_FOUND", "msg": "未知接口。"}, status=404
         )

@@ -3,7 +3,8 @@
 - 请求用 request() 发出，带自增 ref，阻塞等待对应的 ACK 或 ERROR。
 - 心跳每 heartbeat_interval 秒发一次 PING，连续三次没收到任何帧就断开重连。
 - 连接断开且保存了登录凭据时，每 RECONNECT_INTERVAL 秒重试一次，
-  连上后自动重新登录。退出登录或被挤下线后不再自动重连。
+  连上后自动重新登录；用户点“恢复连接”时立即重试一次，不打乱节奏。
+  退出登录或被挤下线后不再自动重连，退出登录会先发一条 LOGOUT。
 """
 
 import socket
@@ -50,6 +51,7 @@ class ChatClient:
         self._ref_lock = threading.Lock()
         self._next_ref = 0
         self._pending: dict[int, _Pending] = {}
+        self._retry = threading.Event()
         self._ping_misses = 0
         self._frames_since_ping = 0
         self._lost = threading.Event()
@@ -83,12 +85,33 @@ class ChatClient:
         self._auto_reconnect = True
 
     def logout(self) -> None:
-        """退出登录：清掉凭据，不再自动重连，下次登录时重新连接。"""
-        self.username = None
-        self.password = None
+        """退出登录：先发 LOGOUT（正常退出），再清掉凭据，不再自动重连。"""
         self._auto_reconnect = False
         self._want_connection = False
+        self._send_logout()
+        self.username = None
+        self.password = None
         self._close_socket()
+
+    def request_reconnect(self) -> None:
+        """断线期间用户点“恢复连接”：唤醒重连循环，立即重试一次。"""
+        self._retry.set()
+
+    def _send_logout(self) -> None:
+        """给服务器发一条 LOGOUT 帧，让这次断开按正常退出处理。
+
+        发完就返回，不等 ACK：服务器收到后回 ACK 并关闭连接，这里随后
+        自己关掉 socket。没有连接或发送失败时只当作断线退出。
+        """
+        if self._sock is None:
+            return
+        with self._ref_lock:
+            self._next_ref += 1
+            payload: dict[str, Any] = {"type": "LOGOUT", "ref": self._next_ref}
+        try:
+            self._send(payload)
+        except OSError:
+            pass
 
     # --- 请求 ---
 
@@ -104,22 +127,38 @@ class ChatClient:
         """
         if not self._wait_ready(msg_type, timeout):
             return {"ok": False, "code": "DISCONNECTED", "msg": "连接已断开，正在重连…"}
+        payload: dict[str, Any] = {"type": msg_type}
+        if fields:
+            payload.update(fields)
+        return self._send_and_wait(
+            payload,
+            timeout,
+            disconnected_msg="连接已断开，正在重连…",
+            timeout_msg="请求超时，请稍后重试。",
+        )
+
+    def _send_and_wait(
+        self,
+        payload: dict[str, Any],
+        timeout: float,
+        disconnected_msg: str,
+        timeout_msg: str,
+    ) -> dict[str, Any]:
+        """分配 ref、发帧、带超时等对应应答；发送失败或超时就回收 ref。"""
         with self._ref_lock:
             self._next_ref += 1
             ref = self._next_ref
             pending = _Pending()
             self._pending[ref] = pending
-        payload: dict[str, Any] = {"type": msg_type, "ref": ref}
-        if fields:
-            payload.update(fields)
+        payload = {**payload, "ref": ref}
         try:
             self._send(payload)
         except OSError:
             self._forget(ref)
-            return {"ok": False, "code": "DISCONNECTED", "msg": "连接已断开，正在重连…"}
+            return {"ok": False, "code": "DISCONNECTED", "msg": disconnected_msg}
         if not pending.event.wait(timeout):
             self._forget(ref)
-            return {"ok": False, "code": "TIMEOUT", "msg": "请求超时，请稍后重试。"}
+            return {"ok": False, "code": "TIMEOUT", "msg": timeout_msg}
         return pending.result
 
     def _forget(self, ref: int) -> None:
@@ -161,7 +200,7 @@ class ChatClient:
             try:
                 self._open_connection()
             except OSError:
-                if self._stop.wait(RECONNECT_INTERVAL):
+                if self._reconnect_wait():
                     return
                 continue
             # 连接已建立（需要时自动重新登录也已完成），等它断开
@@ -174,8 +213,19 @@ class ChatClient:
             if not self._want_connection:
                 # 登出或被挤下线导致的断开：不再自动重连，也不必等待
                 continue
-            if self._stop.wait(RECONNECT_INTERVAL):
+            if self._reconnect_wait():
                 return
+
+    def _reconnect_wait(self) -> bool:
+        """重连间隔里等待；用户点“恢复连接”会提前唤醒，立即重试一次。
+
+        返回 True 表示同时收到了停止信号，调用方应退出循环。
+        """
+        self._retry.clear()
+        while not self._stop.wait(0.2):
+            if self._retry.is_set():
+                return False
+        return True
 
     def _open_connection(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=5.0)
@@ -205,28 +255,16 @@ class ChatClient:
 
     def _login_now(self) -> dict[str, Any]:
         assert self.username is not None and self.password is not None
-        with self._ref_lock:
-            self._next_ref += 1
-            ref = self._next_ref
-        pending = _Pending()
-        with self._ref_lock:
-            self._pending[ref] = pending
-        try:
-            self._send(
-                {
-                    "type": "LOGIN",
-                    "ref": ref,
-                    "username": self.username,
-                    "password": self.password,
-                }
-            )
-        except OSError:
-            self._forget(ref)
-            return {"ok": False, "code": "DISCONNECTED", "msg": "连接已断开"}
-        if not pending.event.wait(REQUEST_TIMEOUT):
-            self._forget(ref)
-            return {"ok": False, "code": "TIMEOUT", "msg": "重新登录超时"}
-        return pending.result
+        return self._send_and_wait(
+            {
+                "type": "LOGIN",
+                "username": self.username,
+                "password": self.password,
+            },
+            REQUEST_TIMEOUT,
+            disconnected_msg="连接已断开",
+            timeout_msg="重新登录超时",
+        )
 
     def _reader_loop(self) -> None:
         sock = self._sock

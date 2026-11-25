@@ -86,13 +86,13 @@ class FrameClient:
         self, predicate: Callable[[dict[str, Any]], bool], timeout: float = 3.0
     ) -> dict[str, Any]:
         """持续收帧直到断言成立，返回那帧。期间收到的其他帧进入积压队列。"""
-        deadline_frames: list[dict[str, Any]] = []
+        other_frames: list[dict[str, Any]] = []
         while True:
             frame = self.recv_frame(timeout)
             if predicate(frame):
-                self.pending = deadline_frames + self.pending
+                self.pending = other_frames + self.pending
                 return frame
-            deadline_frames.append(frame)
+            other_frames.append(frame)
 
     def drain_frames(self, within: float = 0.6) -> list[dict[str, Any]]:
         """收一段时间内的全部帧并返回，超时正常结束。"""
