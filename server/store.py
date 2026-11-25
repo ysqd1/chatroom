@@ -212,6 +212,52 @@ class Store:
             self._conn.commit()
             return group_id
 
+    def open_private(self, initiator: str, target: str) -> tuple[int, bool]:
+        """找到（没有才创建）两个人的私聊，返回 (群聊编号, 是否新建)。
+
+        私聊固定两名成员，建出来就是 is_private 标记，不产生任何消息。
+        目标用户不存在（或名字是 Agent）抛 UserNotFoundError；查找和创建
+        在同一把锁里完成，两个人之间永远只有一个私聊。人数缩到两人的普通
+        群不是私聊，不会在这里被找到。
+        """
+        with self._lock:
+            target_row = self._conn.execute(
+                "SELECT user_id, is_agent FROM users WHERE username = ?", (target,)
+            ).fetchone()
+            if target_row is None or target_row[1]:
+                raise UserNotFoundError(target)
+            target_id = int(target_row[0])
+            initiator_row = self._conn.execute(
+                "SELECT user_id FROM users WHERE username = ?", (initiator,)
+            ).fetchone()
+            assert initiator_row is not None  # 发请求的人一定已登录
+            initiator_id = int(initiator_row[0])
+            row = self._conn.execute(
+                "SELECT m1.group_id FROM members m1"
+                " JOIN members m2 ON m2.group_id = m1.group_id"
+                " JOIN groups g ON g.group_id = m1.group_id"
+                " WHERE g.is_private = 1 AND m1.user_id = ? AND m2.user_id = ?"
+                " ORDER BY m1.group_id LIMIT 1",
+                (initiator_id, target_id),
+            ).fetchone()
+            if row is not None:
+                return int(row[0]), False
+            now = _now()
+            cursor = self._conn.execute(
+                "INSERT INTO groups(name, is_private, created_at) VALUES(?, 1, ?)",
+                (target, now),
+            )
+            lastrowid = cursor.lastrowid
+            assert lastrowid is not None
+            group_id = int(lastrowid)
+            self._conn.executemany(
+                "INSERT INTO members(group_id, user_id, joined_at, last_read_msg_id)"
+                " VALUES(?, ?, ?, 0)",
+                [(group_id, initiator_id, now), (group_id, target_id, now)],
+            )
+            self._conn.commit()
+            return group_id, True
+
     def post_message(
         self, group_id: int, sender: str, kind: str, text: str
     ) -> dict[str, Any]:

@@ -143,14 +143,17 @@ class ChatServer:
             if info is None:
                 continue
             members = self.store.member_names(group_id)
+            others = [name for name in members if name != username]
+            # 私聊对每个人显示的都是对方的名字；群聊用存的群名
+            name = others[0] if info["is_private"] and others else info["name"]
             entries.append(
                 (
                     last["msg_id"],
                     {
                         "group_id": group_id,
-                        "name": info["name"],
+                        "name": name,
                         "is_private": info["is_private"],
-                        "members": [name for name in members if name != username],
+                        "members": others,
                         "unread": 0,
                         "last_read_msg_id": self.store.last_read_msg_id(
                             group_id, username

@@ -25,6 +25,7 @@ DEFAULT_SEARCH_LIMIT = 50
 MAX_SEARCH_LIMIT = 100
 
 KICK_REASON = "账号在别处登录，当前连接已断开。请重新登录。"
+AGENT_NAME = "Agent"
 
 
 def message_frame(group_id: int, msg: dict[str, Any]) -> dict[str, Any]:
@@ -191,6 +192,45 @@ def _handle_create_group(
     server.push_chats(members)
 
 
+def _handle_open_private(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """打开（没有就创建）和某人的私聊。
+
+    创建私聊不产生任何消息，也什么都不推送：聊天列表只包含至少有一条
+    消息的聊天，第一条消息发出后它才随 SEND 后的 GROUPS 出现在双方列表里。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    requester = conn.username
+    assert requester is not None
+    username = msg.get("username")
+    if not isinstance(username, str) or not 1 <= len(username) <= MAX_USERNAME_LEN:
+        conn.send_error("INVALID_INPUT", "用户名长度需在 1 到 20 个字符之间。", ref)
+        return
+    if username == requester:
+        conn.send_error("INVALID_INPUT", "不能和自己私聊。", ref)
+        return
+    if username.lower() == AGENT_NAME.lower():
+        conn.send_error("INVALID_INPUT", "不能和 Agent 私聊。", ref)
+        return
+    try:
+        group_id, _created = server.store.open_private(requester, username)
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame(
+        {
+            "type": "ACK",
+            "ref": ref,
+            "group_id": group_id,
+            "name": username,
+            "is_private": True,
+        }
+    )
+
+
 def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) -> None:
     ref = msg.get("ref")
     if not _require_login(conn, ref):
@@ -351,6 +391,7 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "PING": _handle_ping,
     "LIST_USERS": _handle_list_users,
     "CREATE_GROUP": _handle_create_group,
+    "OPEN_PRIVATE": _handle_open_private,
     "SEND": _handle_send,
     "RECALL": _handle_recall,
     "SEARCH": _handle_search,

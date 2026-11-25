@@ -6,6 +6,8 @@
 // 工单（03）接上：新建群聊弹窗、聊天列表（GROUPS 推送，按最近消息排序、
 // 四个筛选按钮）、聊天窗口的消息流（GET_HISTORY 拉最近一页、向上滚动翻更早）、
 // 输入区和发送（SEND，Enter 发送 Shift+Enter 换行、自动增高、字数统计）。
+// 工单（04）接上：通讯录点人打开私聊（OPEN_PRIVATE，第一条消息之前不在
+// 聊天列表里，窗口里显示提示）、私聊详情抽屉（Agent + 两名成员，不可拉人退群）。
 // 工单（07）接上：撤回。自己发的消息悬停出现“撤回”，超过时限显示
 // “已超过 2 分钟”；点撤回发 RECALL，服务器推 RECALLED 后消息在所有人
 // 界面上替换成一行灰色小字，聊天列表预览由 GROUPS 推送更新。
@@ -13,7 +15,7 @@
 // SEARCH（scope=chat）；命中按“第几条 / 共几条”展示，上一条/下一条循环
 // 跳转，命中的消息在消息流里高亮、当前那条滚动到可见位置并闪一下，
 // 还没加载的命中先翻页加载出来再定位，关闭搜索条后高亮消失。
-// 后面的票在这份脚本上继续接：私聊、成员管理、未读数、全局搜索、Agent。
+// 后面的票在这份脚本上继续接：成员管理、未读数、全局搜索、Agent。
 (function () {
   "use strict";
 
@@ -40,6 +42,8 @@
     "toggleInChatSearchBtn", "inChatSearchBar", "inChatSearchInput", "inChatMatchCount",
     "inChatPrevBtn", "inChatNextBtn", "closeInChatSearchBtn",
     "messageInput", "sendBtn", "charCounter", "insertAtAgentBtn",
+    "toggleDrawerBtn", "infoDrawer", "drawerBackdrop", "drawerTitle", "drawerBody",
+    "closeDrawerBtn",
     "profilePopover", "popoverUsername", "popoverConnState", "logoutBtn",
     "createGroupModal", "newGroupName", "createGroupMemberList", "selectedMemberCount",
     "createGroupError", "cancelCreateGroupBtn", "confirmCreateGroupBtn",
@@ -61,6 +65,7 @@
     chats: [], // 聊天列表，来自 GROUPS 推送
     messages: {}, // 群编号 -> { list, ids, hasMore, loaded, loading }
     activeChatId: null,
+    drawerOpen: false,
     authMode: "login",
     // 聊天内搜索：命中列表来自服务器的 SEARCH_RESULT，按时间倒序
     inChatSearchOpen: false,
@@ -282,6 +287,7 @@
     clearInChatSearch();
     renderChrome();
     renderSidebar();
+    renderDrawer();
     var thread = threadFor(chatId);
     if (!thread.loaded && !thread.loading) {
       thread.loading = true;
@@ -332,6 +338,45 @@
       renderChat(false);
       // 保持视口里原来的内容不跳动
       viewport.scrollTop = viewport.scrollHeight - prevHeight + prevTop;
+    });
+  }
+
+  // --- 私聊 ---
+
+  function openPrivateChat(username) {
+    if (!state.loggedIn) return;
+    // 不能和自己私聊，点了没有反应；Agent 不是私聊对象
+    if (username === state.currentUser || username === AGENT_NAME) return;
+    // 两个人之间始终只有一个私聊：聊天列表里已有的直接打开
+    for (var i = 0; i < state.chats.length; i++) {
+      var chat = state.chats[i];
+      if (chat.is_private && (chat.members || []).indexOf(username) !== -1) {
+        selectChat(chat.group_id);
+        return;
+      }
+    }
+    apiRequest("OPEN_PRIVATE", { username: username }).then(function (result) {
+      if (!result.ok) {
+        showToast(result.msg || "打开私聊失败。");
+        return;
+      }
+      var groupId = result.data.group_id;
+      // 第一条消息之前私聊不在任何人的聊天列表里，服务器也就不会为它
+      // 推 GROUPS。这里放一个本地占位让窗口立刻打开，发出第一条消息后
+      // 由 GROUPS 推送换成正式条目。
+      if (!getChat(groupId)) {
+        state.chats.unshift({
+          group_id: groupId,
+          name: username,
+          is_private: true,
+          members: [username],
+          unread: 0,
+          last_read_msg_id: 0,
+          last_preview: "",
+          last_ts: "",
+        });
+      }
+      selectChat(groupId);
     });
   }
 
@@ -419,6 +464,7 @@
     state.chats = [];
     state.messages = {};
     state.activeChatId = null;
+    state.drawerOpen = false;
   }
 
   function handleLogout() {
@@ -518,6 +564,9 @@
         '</span><span style="font-size:11px;color:var(--status-online);">在线</span></div>' +
         '<div class="chat-item-preview">聊天室成员</div>' +
         "</div>";
+      btn.addEventListener("click", function () {
+        openPrivateChat(username);
+      });
       container.appendChild(btn);
     });
   }
@@ -630,9 +679,15 @@
     var lastDateStr = "";
 
     if (!thread.list.length) {
+      // 还没有消息的私聊提示发出第一条消息后才会进聊天列表
+      var emptyHint = !thread.loaded
+        ? "正在加载聊天记录…"
+        : chat.is_private
+          ? "发送第一条消息后，这段私聊会出现在双方的聊天列表中。"
+          : "还没有消息。";
       col.innerHTML =
         '<div style="padding:32px 24px;color:var(--text-secondary);font-size:13px;">' +
-        (thread.loaded ? "还没有消息。" : "正在加载聊天记录…") +
+        emptyHint +
         "</div>";
     }
 
@@ -755,6 +810,49 @@
       row.appendChild(actions);
     }
     return row;
+  }
+
+  // --- 聊天详情抽屉 ---
+
+  // Agent 出现在每个聊天的成员列表里，标“AI 虚拟成员”；私聊的抽屉没有
+  // 拉人和退群按钮（工单 05 给群聊抽屉接上这两个操作）。
+  function renderDrawer() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || !state.drawerOpen) {
+      els.infoDrawer.classList.remove("open");
+      els.drawerBackdrop.classList.remove("open");
+      return;
+    }
+
+    els.infoDrawer.classList.add("open");
+    els.drawerBackdrop.classList.add("open");
+    els.drawerTitle.textContent = chat.is_private ? "私聊详情" : "群聊成员";
+
+    var humanNames = [state.currentUser].concat(chat.members || []);
+    var rows =
+      '<div class="member-row">' +
+      '<div class="member-left"><div class="avatar sm"><img src="' + AGENT_AVATAR + '" alt="Agent" /></div>' +
+      '<span class="member-name">Agent</span></div>' +
+      '<span class="member-status">AI 虚拟成员</span></div>';
+    humanNames.forEach(function (name) {
+      var online = state.users.indexOf(name) !== -1;
+      rows +=
+        '<div class="member-row">' +
+        '<div class="member-left"><div class="avatar sm" style="background:#262C37;color:' + getUserColor(name) + ';">' +
+        escapeHtml(name.slice(0, 1)) +
+        '<span class="avatar-online-dot ' + (online ? "" : "offline") + '"></span></div>' +
+        '<span class="member-name">' + escapeHtml(name) + (name === state.currentUser ? "（我）" : "") + "</span></div>" +
+        '<span class="member-status ' + (online ? "online" : "") + '">' + (online ? "在线" : "离线") + "</span></div>";
+    });
+
+    els.drawerBody.innerHTML =
+      '<div class="drawer-section">' +
+      '<div class="drawer-section-title"><span>成员列表（' + humanNames.length + ' 人）</span></div>' +
+      '<div style="display:flex;flex-direction:column;gap:2px;">' + rows + "</div>" +
+      (chat.is_private
+        ? '<div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">私聊固定为两名成员，不可拉人或退群。</div>'
+        : "") +
+      "</div>";
   }
 
   function handleRecallMessage(chat, msgId) {
@@ -890,6 +988,7 @@
     renderChrome();
     renderSidebar();
     renderChat(scrollToBottom);
+    renderDrawer();
   }
 
   function closePopovers() {
@@ -1115,6 +1214,19 @@
     els.createGroupModal.classList.remove("open");
   });
   els.confirmCreateGroupBtn.addEventListener("click", confirmCreateGroup);
+
+  els.toggleDrawerBtn.addEventListener("click", function () {
+    state.drawerOpen = !state.drawerOpen;
+    renderDrawer();
+  });
+  els.closeDrawerBtn.addEventListener("click", function () {
+    state.drawerOpen = false;
+    renderDrawer();
+  });
+  els.drawerBackdrop.addEventListener("click", function () {
+    state.drawerOpen = false;
+    renderDrawer();
+  });
 
   els.insertAtAgentBtn.addEventListener("click", function () {
     var cur = els.messageInput.value;
