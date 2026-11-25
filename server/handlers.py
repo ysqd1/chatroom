@@ -277,6 +277,38 @@ def _handle_add_members(
     server.push_chats(everyone)
 
 
+def _handle_join_group(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """进群：请求者把自己加进一个非私聊群，发系统提示并推 GROUPS。
+
+    系统提示“某某 加入了群聊”发给包括新成员在内的全部在线成员；
+    新成员从进群那一刻起才能看到消息，进群前的记录对他不可见。
+    拒绝时（群不存在或已无成员、私聊、已是成员）什么都没变。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    try:
+        name = server.store.join_group(group_id, username)
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{username} 加入了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id, "name": name})
+    everyone = server.store.member_names(group_id)
+    server.deliver_to_users(everyone, message_frame(group_id, notice))
+    server.push_chats(everyone)
+
+
 def _handle_leave_group(
     server: "ChatServer", conn: "Connection", msg: dict[str, Any]
 ) -> None:
@@ -440,13 +472,9 @@ def _handle_search(
         return
     username = conn.username
     assert username is not None
-    # 聊天内搜索（scope=chat）；全局搜索（scope=global）是后面的票
-    if msg.get("scope") != "chat":
+    scope = msg.get("scope")
+    if scope not in ("chat", "global"):
         conn.send_error("INVALID_INPUT", "搜索范围不正确。", ref)
-        return
-    group_id = _int_or_none(msg.get("group_id"))
-    if group_id is None:
-        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
         return
     keyword = msg.get("keyword")
     if not isinstance(keyword, str) or not keyword:
@@ -460,20 +488,34 @@ def _handle_search(
         limit = DEFAULT_SEARCH_LIMIT
     limit = min(limit, MAX_SEARCH_LIMIT)
     try:
-        messages = server.store.search_messages(group_id, username, keyword, limit)
+        if scope == "chat":
+            group_id = _int_or_none(msg.get("group_id"))
+            if group_id is None:
+                conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+                return
+            messages = server.store.search_messages(group_id, username, keyword, limit)
+            # groups/users 属于全局搜索的应答字段，聊天内搜索恒为空
+            conn.send_frame(
+                {
+                    "type": "SEARCH_RESULT",
+                    "ref": ref,
+                    "messages": messages,
+                    "groups": [],
+                    "users": [],
+                }
+            )
+            return
+        result = server.store.search_global(username, keyword, limit)
     except StoreError as exc:
         conn.send_error(exc.code, exc.msg, ref)
         return
-    # groups/users 属于全局搜索的应答字段，聊天内搜索恒为空
-    conn.send_frame(
-        {
-            "type": "SEARCH_RESULT",
-            "ref": ref,
-            "messages": messages,
-            "groups": [],
-            "users": [],
-        }
-    )
+    # 在线状态服务器说了算：用户段每人带一个 online 标记
+    online = set(server.online_names())
+    result["users"] = [
+        {"username": user["username"], "online": user["username"] in online}
+        for user in result["users"]
+    ]
+    conn.send_frame({"type": "SEARCH_RESULT", "ref": ref, **result})
 
 
 _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None]] = {
@@ -484,6 +526,7 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "LIST_USERS": _handle_list_users,
     "CREATE_GROUP": _handle_create_group,
     "OPEN_PRIVATE": _handle_open_private,
+    "JOIN_GROUP": _handle_join_group,
     "ADD_MEMBERS": _handle_add_members,
     "LEAVE_GROUP": _handle_leave_group,
     "SEND": _handle_send,
