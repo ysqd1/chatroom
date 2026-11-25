@@ -437,6 +437,42 @@ class Store:
             ).fetchone()
         return 0 if row is None else int(row[0])
 
+    def mark_read(self, group_id: int, username: str, up_to: int) -> bool:
+        """把用户在一个群里的已读位置推进到 up_to，只前进不后退。
+
+        已读只由客户端确认：服务器只记录客户端上报的编号，不替用户把
+        没显示过的消息标成已读。群不存在抛 GroupNotFoundError，不是成员
+        抛 NotMemberError。返回已读位置是否真的变化。
+        """
+        self.assert_group_member(group_id, username)
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE members SET last_read_msg_id = ? WHERE group_id = ?"
+                " AND user_id = (SELECT user_id FROM users WHERE username = ?)"
+                " AND last_read_msg_id < ?",
+                (up_to, group_id, username, up_to),
+            )
+            changed = cursor.rowcount > 0
+            self._conn.commit()
+        return changed
+
+    def unread_count(self, group_id: int, username: str) -> int:
+        """未读数：可见记录里已读位置之后的消息数量。
+
+        不是成员或还没有消息时是 0。成员加入前的消息不算（可见记录的
+        边界由加入时间决定，目前的成员都是从建群就在，所以这里的计数
+        就是已读位置之后的全部消息）。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE group_id = ? AND msg_id >"
+                " COALESCE((SELECT members.last_read_msg_id FROM members"
+                "  JOIN users ON users.user_id = members.user_id"
+                "  WHERE members.group_id = ? AND users.username = ?), 0)",
+                (group_id, group_id, username),
+            ).fetchone()
+        return int(row[0])
+
     def all_usernames(self) -> list[str]:
         """全部注册用户的用户名（不含 Agent），按注册顺序。"""
         with self._lock:

@@ -132,7 +132,7 @@ class ChatServer:
         """组装一个用户的聊天列表，按最近一条消息从新到旧排序。
 
         列表只包含至少有一条消息的聊天；每个聊天带除自己以外的成员、
-        未读数、已读位置和最后一条消息的预览。
+        未读数（已读位置之后的消息数量）、已读位置和最后一条消息的预览。
         """
         entries: list[tuple[int, dict]] = []
         for group_id in self.store.user_group_ids(username):
@@ -154,7 +154,7 @@ class ChatServer:
                         "name": name,
                         "is_private": info["is_private"],
                         "members": others,
-                        "unread": 0,
+                        "unread": self.store.unread_count(group_id, username),
                         "last_read_msg_id": self.store.last_read_msg_id(
                             group_id, username
                         ),

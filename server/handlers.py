@@ -298,6 +298,42 @@ def _int_or_none(value: Any) -> int | None:
     return None
 
 
+def _handle_mark_read(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """客户端确认已读：把已读位置推进到它已经显示出来的最新一条消息。
+
+    服务器只记录客户端上报的编号，从不替用户把没显示过的消息标成
+    已读；位置只前进不后退。位置真的变化时，向这个成员自己推送
+    GROUPS（只有他的未读数和已读位置变了）。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    up_to = _int_or_none(msg.get("up_to"))
+    if group_id is None or up_to is None or up_to < 0:
+        conn.send_error("INVALID_INPUT", "群聊编号或已读位置不正确。", ref)
+        return
+    try:
+        changed = server.store.mark_read(group_id, username, up_to)
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame(
+        {
+            "type": "ACK",
+            "ref": ref,
+            "group_id": group_id,
+            "last_read_msg_id": server.store.last_read_msg_id(group_id, username),
+        }
+    )
+    if changed:
+        server.push_chats([username])
+
+
 def _handle_get_history(
     server: "ChatServer", conn: "Connection", msg: dict[str, Any]
 ) -> None:
@@ -345,6 +381,7 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "LIST_USERS": _handle_list_users,
     "CREATE_GROUP": _handle_create_group,
     "OPEN_PRIVATE": _handle_open_private,
+    "MARK_READ": _handle_mark_read,
     "SEND": _handle_send,
     "RECALL": _handle_recall,
     "GET_HISTORY": _handle_get_history,

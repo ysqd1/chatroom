@@ -210,7 +210,8 @@ class PrivateChatListTests(ServerFixture):
         self.assertEqual(mine[0]["members"], ["乙"])
         self.assertEqual(mine[0]["last_preview"], "我: 在吗")
         self.assertEqual(mine[0]["last_read_msg_id"], 0)
-        self.assertEqual(mine[0]["unread"], 0)
+        # 已读只由客户端确认：甲发的这条在 MARK_READ 之前也计在她的未读里
+        self.assertEqual(mine[0]["unread"], 1)
         self.assertEqual(mine[0]["last_ts"], sent["ts"])
 
         theirs = next_chats(bob)

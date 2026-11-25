@@ -1546,11 +1546,8 @@
       font-size: 12px;
     }
 
-    .unread-pill {
-      background: #6876B6;
-      color: #F5F6FA;
-      font-weight: 600;
-    }
+    /* 未读圆标按工单 06 保持绿色：沿用上面基础定义的
+       var(--status-online) 底、深色字，这里不再覆盖颜色 */
 
     .main-pane {
       background: var(--bg-main);

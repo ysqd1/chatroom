@@ -360,7 +360,8 @@ class ChatListTests(ServerFixture):
             self.assertEqual(chat["name"], "周末联调群", viewer)
             self.assertFalse(chat["is_private"], viewer)
             self.assertEqual(chat["members"], others, viewer)
-            self.assertEqual(chat["unread"], 0, viewer)
+            # 建群的系统提示也是一条消息：没人标记已读之前计在未读里
+            self.assertEqual(chat["unread"], 1, viewer)
             self.assertEqual(chat["last_read_msg_id"], 0, viewer)
             # 系统提示的预览是原文
             self.assertEqual(
