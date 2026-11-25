@@ -216,6 +216,41 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     server.push_chats(members)
 
 
+def _handle_recall(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    msg_id = _int_or_none(msg.get("msg_id"))
+    if group_id is None or msg_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号或消息编号不正确。", ref)
+        return
+    try:
+        recalled = server.store.recall_message(
+            group_id, msg_id, username, server.config.recall_window
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "msg_id": msg_id})
+    members = server.store.member_names(group_id)
+    # 撤回通知先走，聊天列表（预览变了）紧随其后
+    server.deliver_to_users(
+        members,
+        {
+            "type": "RECALLED",
+            "group_id": group_id,
+            "msg_id": recalled["msg_id"],
+            "by": username,
+        },
+    )
+    server.push_chats(members)
+
+
 def _int_or_none(value: Any) -> int | None:
     """把请求里的编号字段转成 int；缺失、布尔或类型不对时返回 None。"""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -270,5 +305,6 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "LIST_USERS": _handle_list_users,
     "CREATE_GROUP": _handle_create_group,
     "SEND": _handle_send,
+    "RECALL": _handle_recall,
     "GET_HISTORY": _handle_get_history,
 }

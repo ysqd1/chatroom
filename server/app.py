@@ -17,10 +17,11 @@ def preview_text(viewer: str, msg: dict[str, Any]) -> str:
     """聊天列表里最后一条消息的预览，规则按 spec。
 
     自己发的带“我: ”前缀，别人发的带“用户名: ”，Agent 发的带
-    “Agent: ”，系统提示显示原文，已撤回的显示撤回说明。
+    “Agent: ”，系统提示显示原文，已撤回的按界面参考稿显示“（你或
+    发送人）撤回了一条消息”。
     """
     if msg["recalled"]:
-        who = "我" if msg["sender"] == viewer else msg["sender"]
+        who = "你" if msg["sender"] == viewer else msg["sender"]
         return f"{who}撤回了一条消息"
     if msg["kind"] == "notice":
         return msg["text"]
