@@ -4,6 +4,7 @@ import socket
 import threading
 from typing import Any
 
+from server.agent import AgentRunner
 from server.config import Config
 from server.connection import Connection
 from server.handlers import dispatch_message as _dispatch
@@ -35,6 +36,7 @@ class ChatServer:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.store = Store(config.db_path)
+        self.agent = AgentRunner(self)
         self._online: dict[str, Connection] = {}
         self._connections: set[Connection] = set()
         self._table_lock = threading.Lock()
@@ -67,6 +69,7 @@ class ChatServer:
             conn.close(notify_server=False)
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2)
+        self.agent.shutdown()
         self.store.close()
 
     @property

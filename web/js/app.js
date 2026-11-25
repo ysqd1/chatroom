@@ -18,7 +18,13 @@
 // SEARCH（scope=chat）；命中按“第几条 / 共几条”展示，上一条/下一条循环
 // 跳转，命中的消息在消息流里高亮、当前那条滚动到可见位置并闪一下，
 // 还没加载的命中先翻页加载出来再定位，关闭搜索条后高亮消失。
-// 后面的票在这份脚本上继续接：未读数、全局搜索、Agent。
+// 工单（10）接上：Agent。AGENT_STATUS 推送驱动消息流末尾的处理中那一行
+// （脉冲圆点、“Agent 正在处理 @某某的请求”、当前阶段、已发生的工具调用，
+// done 后消失）；Agent 的回复（MSG kind=agent）按 Markdown 渲染，名字旁
+// 有 AI 标记、上方“回复 @发起人”，下方的工具调用过程默认收起、点开看
+// 每一步的序号、工具名、可读范围内标记、耗时、参数和结果摘要，代码块带
+// 复制按钮。所有来自服务器的内容插入页面前都先转义。
+// 后面的票在这份脚本上继续接：未读数、全局搜索。
 (function () {
   "use strict";
 
@@ -78,6 +84,9 @@
     inChatSearchKeyword: "",
     inChatMatchIds: [],
     inChatMatchIndex: 0,
+    // Agent：正在处理的任务按聊天分组，工具调用过程的展开状态按消息编号记
+    processingByChat: {},
+    openTraces: {},
   };
 
   // --- 小工具 ---
@@ -223,6 +232,8 @@
       handleIncomingMessage(event);
     } else if (type === "RECALLED") {
       handleRecalledNotice(event);
+    } else if (type === "AGENT_STATUS") {
+      handleAgentStatus(event);
     } else if (type === "CONN") {
       state.disconnected = !event.connected;
       state.connAddr = event.addr || "";
@@ -268,6 +279,49 @@
     });
     if (changed && frame.group_id === state.activeChatId) {
       renderChat(false);
+    }
+  }
+
+  // --- Agent 任务的处理中提示 ---
+
+  // AGENT_STATUS 四个阶段在界面上的文字（spec：scope、tool、generate、done）
+  var AGENT_STAGE_TEXT = {
+    scope: "正在校验当前聊天的可读范围…",
+    tool: "正在调用工具读取聊天记录…",
+    generate: "正在生成回复…",
+  };
+
+  function handleAgentStatus(event) {
+    var chatId = event.group_id;
+    if (chatId == null || !state.loggedIn) return;
+    if (event.stage === "done") {
+      // 任务结束：这一行消失
+      var list = state.processingByChat[chatId] || [];
+      state.processingByChat[chatId] = list.filter(function (t) {
+        return t.taskId !== event.task_id;
+      });
+      if (chatId === state.activeChatId) renderChat(false);
+      return;
+    }
+    if (!state.processingByChat[chatId]) state.processingByChat[chatId] = [];
+    var tasks = state.processingByChat[chatId];
+    var task = null;
+    tasks.forEach(function (t) {
+      if (t.taskId === event.task_id) task = t;
+    });
+    var isNew = false;
+    if (!task) {
+      task = { taskId: event.task_id, sender: event.initiator, stage: "", steps: [] };
+      tasks.push(task);
+      isNew = true;
+    }
+    if (event.stage === "tool" && event.tool_call) {
+      var call = event.tool_call;
+      task.steps.push(call.tool + "(" + JSON.stringify(call.args) + ") → " + call.summary);
+    }
+    task.stage = AGENT_STAGE_TEXT[event.stage] || event.stage;
+    if (chatId === state.activeChatId) {
+      renderChat(isNew);
     }
   }
 
@@ -481,6 +535,8 @@
     state.allUsers = {};
     state.chats = [];
     state.messages = {};
+    state.processingByChat = {};
+    state.openTraces = {};
     state.activeChatId = null;
     state.drawerOpen = false;
   }
@@ -739,11 +795,53 @@
       col.appendChild(buildMessageRow(m, searchKeyword));
     });
 
+    // Agent 处理中：消息流末尾每个进行中的任务占一行
+    var procs = state.processingByChat[chat.group_id] || [];
+    procs.forEach(function (proc) {
+      var procEl = document.createElement("div");
+      procEl.className = "agent-processing";
+      var stepsHtml = "";
+      (proc.steps || []).forEach(function (s) {
+        stepsHtml +=
+          '<div style="font-family:var(--font-mono);font-size:11.5px;color:#70A5FD;margin-top:3px;">→ ' +
+          escapeHtml(s) +
+          "</div>";
+      });
+      procEl.innerHTML =
+        '<div class="avatar sm"><img src="' + AGENT_AVATAR + '" alt="Agent" /></div>' +
+        '<div style="flex:1;min-width:0;">' +
+        '<div style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-primary);">' +
+        '<span class="pulse-dot"></span>' +
+        "<span>Agent 正在处理 @" + escapeHtml(proc.sender) + " 的请求</span>" +
+        "</div>" +
+        '<div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">' +
+        escapeHtml(proc.stage || "") +
+        "</div>" +
+        stepsHtml +
+        "</div>";
+      col.appendChild(procEl);
+    });
+
     // 悬停在自己发的消息上出现“撤回”，点了发 RECALL
     col.querySelectorAll(".recall-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var chat = getChat(state.activeChatId);
         if (chat) handleRecallMessage(chat, Number(btn.dataset.msgId));
+      });
+    });
+
+    // 工具调用过程默认收起，点一下展开/收起；代码块的复制按钮
+    col.querySelectorAll(".trace-toggle").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var card = btn.closest(".trace-card");
+        var msgId = Number(card.dataset.traceMsg);
+        state.openTraces[msgId] = !state.openTraces[msgId];
+        renderChat(false);
+      });
+    });
+    col.querySelectorAll(".copy-code-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        copyToClipboard(btn.dataset.code || "");
       });
     });
 
@@ -760,6 +858,143 @@
     } else if (scrollToBottom) {
       els.messagesViewport.scrollTop = els.messagesViewport.scrollHeight;
     }
+  }
+
+  // --- Agent 回复的 Markdown 排版与工具调用过程 ---
+
+  // Agent 回复按 Markdown 渲染：加粗、列表、行内代码、代码块（带复制按钮）。
+  // 所有内容先转义再排版，与参考稿的 renderAgentMarkdown 一致。
+  function renderAgentMarkdown(rawText, searchKw) {
+    var codeBlocks = [];
+    var text = rawText.replace(/```(\w*)\n([\s\S]*?)```/g, function (_, lang, code) {
+      var idx = codeBlocks.length;
+      codeBlocks.push({ lang: lang || "text", code: code.replace(/\n$/, "") });
+      return "@@CODEBLOCK_" + idx + "@@";
+    });
+
+    var lines = text.split("\n");
+    var html = "";
+    var inUl = false;
+    var inOl = false;
+
+    var closeLists = function () {
+      if (inUl) { html += "</ul>"; inUl = false; }
+      if (inOl) { html += "</ol>"; inOl = false; }
+    };
+
+    var formatInline = function (line) {
+      var s = highlightText(line, searchKw);
+      s = s.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      return s;
+    };
+
+    for (var i = 0; i < lines.length; i++) {
+      var trimmed = lines[i].trim();
+      var cbMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (cbMatch) {
+        closeLists();
+        var cb = codeBlocks[Number(cbMatch[1])];
+        html +=
+          '<div class="code-block-wrap">' +
+          '<div class="code-block-head">' +
+          '<button type="button" class="msg-action-link copy-code-btn" data-code="' +
+          escapeHtml(cb.code) +
+          '">复制</button>' +
+          "</div>" +
+          '<pre class="code-block-pre">' +
+          escapeHtml(cb.code) +
+          "</pre>" +
+          "</div>";
+        continue;
+      }
+      if (!trimmed) {
+        closeLists();
+        continue;
+      }
+      if (trimmed.indexOf("- ") === 0) {
+        if (inOl) { html += "</ol>"; inOl = false; }
+        if (!inUl) { html += "<ul>"; inUl = true; }
+        html += "<li>" + formatInline(trimmed.slice(2)) + "</li>";
+        continue;
+      }
+      var olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { html += "</ul>"; inUl = false; }
+        if (!inOl) { html += "<ol>"; inOl = true; }
+        html += "<li>" + formatInline(olMatch[1]) + "</li>";
+        continue;
+      }
+      closeLists();
+      html += "<p>" + formatInline(trimmed) + "</p>";
+    }
+    closeLists();
+    return '<div class="md-body">' + html + "</div>";
+  }
+
+  function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard
+        .writeText(text)
+        .then(function () { showToast("已复制"); })
+        .catch(function () { fallbackCopy(text); });
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast("已复制");
+    } catch (e) {
+      showToast("复制失败");
+    }
+    ta.remove();
+  }
+
+  // 回复下方的工具调用过程：默认收起，只显示一行摘要，点开看每一步
+  function buildTraceCard(m) {
+    var trace = m.trace || [];
+    var totalMs = 0;
+    trace.forEach(function (t) { totalMs += t.latency_ms || 0; });
+    var countMatch = trace.length && trace[0].summary
+      ? String(trace[0].summary).match(/\d+/)
+      : null;
+    var scannedCount = countMatch ? countMatch[0] : String(trace.length);
+
+    var stepsHtml = "";
+    trace.forEach(function (t, i) {
+      stepsHtml +=
+        '<div class="trace-step">' +
+        '<div class="trace-step-head">' +
+        '<span class="trace-tool-name">#' + (i + 1) + " " + escapeHtml(t.tool) + "</span>" +
+        '<div class="trace-step-metrics">' +
+        '<span class="scope-ok">' + (t.in_scope ? "✓ 可读范围内" : "越权拦截") + "</span>" +
+        "<span>" + (t.latency_ms || 0) + " ms</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="trace-json">args: ' + escapeHtml(JSON.stringify(t.args)) + "</div>" +
+        '<div class="trace-summary">' + escapeHtml(t.summary) + "</div>" +
+        "</div>";
+    });
+
+    var card = document.createElement("div");
+    card.className = "trace-card" + (state.openTraces[m.msg_id] ? " open" : "");
+    card.dataset.traceMsg = String(m.msg_id);
+    card.innerHTML =
+      '<button type="button" class="trace-toggle">' +
+      '<svg class="trace-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>' +
+      "<span>已检索 " + escapeHtml(scannedCount) + " 条历史消息 · " + totalMs + "ms</span>" +
+      "</button>" +
+      '<div class="trace-body">' + stepsHtml + "</div>";
+    return card;
   }
 
   function buildMessageRow(m, searchKeyword) {
@@ -800,7 +1035,10 @@
 
     var text = document.createElement("div");
     text.className = "msg-text";
-    if (searchKeyword && !isAgent) {
+    if (isAgent) {
+      // Agent 回复按 Markdown 排版（先转义再渲染）；上方标明回复给谁
+      text.innerHTML = renderAgentMarkdown(m.text, searchKeyword);
+    } else if (searchKeyword) {
       // 聊天内搜索时命中处高亮；内容先转义再包 <mark>
       text.innerHTML = highlightText(m.text, searchKeyword);
     } else {
@@ -810,7 +1048,16 @@
     var wrap = document.createElement("div");
     wrap.className = "msg-content-wrap";
     wrap.appendChild(meta);
+    if (isAgent && m.reply_to) {
+      var replyRef = document.createElement("div");
+      replyRef.className = "reply-ref";
+      replyRef.textContent = "回复 @" + m.reply_to;
+      wrap.appendChild(replyRef);
+    }
     wrap.appendChild(text);
+    if (isAgent && Array.isArray(m.trace) && m.trace.length) {
+      wrap.appendChild(buildTraceCard(m));
+    }
     row.appendChild(avatar);
     row.appendChild(wrap);
 

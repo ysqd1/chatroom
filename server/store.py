@@ -6,6 +6,7 @@ Agent 也占一行，标记为不可登录，这样用户名 Agent 永远不会�
 
 import hashlib
 import hmac
+import json
 import os
 import sqlite3
 import threading
@@ -378,21 +379,36 @@ class Store:
             self._conn.commit()
 
     def post_message(
-        self, group_id: int, sender: str, kind: str, text: str
+        self,
+        group_id: int,
+        sender: str,
+        kind: str,
+        text: str,
+        reply_to: str | None = None,
+        tool_trace: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """把一条消息存进数据库，返回带完整字段的消息。"""
+        """把一条消息存进数据库，返回带完整字段的消息。
+
+        reply_to 和 tool_trace 只有 Agent 的最终回复才带：回复给发起人，
+        工具调用记录以 JSON 存在这条消息上。
+        """
         ts = _now()
+        trace_json = (
+            json.dumps(tool_trace, ensure_ascii=False)
+            if tool_trace is not None
+            else None
+        )
         with self._lock:
             cursor = self._conn.execute(
-                "INSERT INTO messages(group_id, sender, kind, text, ts, recalled)"
-                " VALUES(?, ?, ?, ?, ?, 0)",
-                (group_id, sender, kind, text, ts),
+                "INSERT INTO messages(group_id, sender, kind, text, ts, recalled,"
+                " reply_to, tool_trace) VALUES(?, ?, ?, ?, ?, 0, ?, ?)",
+                (group_id, sender, kind, text, ts, reply_to, trace_json),
             )
             lastrowid = cursor.lastrowid
             assert lastrowid is not None
             msg_id = int(lastrowid)
             self._conn.commit()
-        return {
+        saved: dict[str, Any] = {
             "msg_id": msg_id,
             "sender": sender,
             "sender_name": sender,
@@ -401,6 +417,11 @@ class Store:
             "ts": ts,
             "recalled": False,
         }
+        if reply_to is not None:
+            saved["reply_to"] = reply_to
+        if tool_trace is not None:
+            saved["trace"] = tool_trace
+        return saved
 
     def assert_group_member(self, group_id: int, username: str) -> None:
         """群不存在抛 GroupNotFoundError，不是成员抛 NotMemberError。"""
@@ -453,14 +474,14 @@ class Store:
             join_after = self._member_filter_locked(group_id, username)
             if after is not None:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                     " WHERE group_id = ? AND msg_id > ?"
                     " ORDER BY msg_id ASC LIMIT ?",
                     (group_id, max(after, join_after), limit),
                 ).fetchall()
             elif before is not None:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                     " WHERE group_id = ? AND msg_id < ? AND msg_id > ?"
                     " ORDER BY msg_id DESC LIMIT ?",
                     (group_id, before, join_after, limit),
@@ -468,7 +489,7 @@ class Store:
                 rows.reverse()
             else:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                     " WHERE group_id = ? AND msg_id > ?"
                     " ORDER BY msg_id DESC LIMIT ?",
                     (group_id, join_after, limit),
@@ -478,7 +499,7 @@ class Store:
 
     @staticmethod
     def _row_to_msg(row: tuple[Any, ...]) -> dict[str, Any]:
-        return {
+        message: dict[str, Any] = {
             "msg_id": int(row[0]),
             "sender": str(row[1]),
             "sender_name": str(row[1]),
@@ -487,6 +508,12 @@ class Store:
             "ts": str(row[4]),
             "recalled": bool(row[5]),
         }
+        # Agent 回复才带这两个字段：回复给谁、工具调用记录
+        if row[6] is not None:
+            message["reply_to"] = str(row[6])
+        if row[7] is not None:
+            message["trace"] = json.loads(str(row[7]))
+        return message
 
     def recall_message(
         self, group_id: int, msg_id: int, username: str, window_seconds: int
@@ -501,7 +528,7 @@ class Store:
         self.assert_group_member(group_id, username)
         with self._lock:
             row = self._conn.execute(
-                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                 " WHERE msg_id = ? AND group_id = ?",
                 (msg_id, group_id),
             ).fetchone()
@@ -538,7 +565,7 @@ class Store:
             join_after = self._member_filter_locked(group_id, username)
             # SQLite 的 LOWER 只折叠 ASCII 字母，和 _ascii_lower 一致
             rows = self._conn.execute(
-                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                 " WHERE group_id = ? AND msg_id > ? AND recalled = 0"
                 "   AND kind != 'notice'"
                 "   AND INSTR(LOWER(text), ?) > 0"
@@ -588,7 +615,7 @@ class Store:
         """群里最新的一条消息，群里还没有消息时返回 None。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                 " WHERE group_id = ? ORDER BY msg_id DESC LIMIT 1",
                 (group_id,),
             ).fetchone()
@@ -601,7 +628,7 @@ class Store:
         with self._lock:
             join_after = self._member_filter_locked(group_id, username)
             row = self._conn.execute(
-                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
                 " WHERE group_id = ? AND msg_id > ? ORDER BY msg_id DESC LIMIT 1",
                 (group_id, join_after),
             ).fetchone()

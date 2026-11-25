@@ -342,6 +342,8 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     members = server.store.member_names(group_id)
     server.deliver_to_users(members, message_frame(group_id, saved))
     server.push_chats(members)
+    # @Agent 开头的消息照常投递和保存，另外发起一个 Agent 任务
+    server.agent.submit_if_trigger(group_id, sender, text)
 
 
 def _handle_recall(
