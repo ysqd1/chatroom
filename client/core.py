@@ -217,14 +217,21 @@ class ChatClient:
                 return
 
     def _reconnect_wait(self) -> bool:
-        """重连间隔里等待；用户点“恢复连接”会提前唤醒，立即重试一次。
+        """重连间隔里等待 RECONNECT_INTERVAL 秒，到点就该重试了。
 
-        返回 True 表示同时收到了停止信号，调用方应退出循环。
+        用户点“恢复连接”会提前唤醒，立即重试一次，不打乱每 2 秒一次的节奏。
+        返回 True 表示收到了停止信号，调用方应退出循环。
         """
         self._retry.clear()
-        while not self._stop.wait(0.2):
+        deadline = time.monotonic() + RECONNECT_INTERVAL
+        while not self._stop.is_set():
             if self._retry.is_set():
                 return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._stop.wait(min(remaining, 0.2)):
+                return True
         return True
 
     def _open_connection(self) -> None:

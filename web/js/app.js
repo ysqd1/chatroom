@@ -1,6 +1,8 @@
 // 智能聊天室网页脚本。普通脚本，不用模块语法，不需要构建。
-// 本票（01）接好：登录页（登录/注册、错误显示）、最左导航栏、侧栏（聊天列表
+// 工单（01）接好：登录页（登录/注册、错误显示）、最左导航栏、侧栏（聊天列表
 // 与通讯录）、聊天窗口空状态、头像菜单与退出登录、连接状态标识和断线横幅。
+// 工单（02）接上：通讯录在线列表随 USERS 推送实时更新，页面加载和重连
+// 成功后用 LIST_USERS 拉一次在线用户列表。
 // 后面的票在这份脚本上继续接：聊天、搜索、撤回、Agent 等都通过本地网桥收发。
 (function () {
   "use strict";
@@ -106,6 +108,16 @@
     };
   }
 
+  function refreshUsers() {
+    // 已登录但还没拿到在线列表时（页面刚加载或刚重连）主动拉一次
+    apiRequest("LIST_USERS").then(function (result) {
+      if (result.ok && result.data && result.data.online) {
+        state.users = result.data.online;
+        renderAll();
+      }
+    });
+  }
+
   function handleEvent(event) {
     var type = event.type;
     if (type === "USERS") {
@@ -116,6 +128,9 @@
       state.connAddr = event.addr || "";
       if (!event.connected && state.loggedIn) {
         showToast("连接已断开，正在重连…");
+      }
+      if (event.connected && state.loggedIn) {
+        refreshUsers();
       }
       renderAll();
     } else if (type === "KICKED") {
@@ -472,10 +487,12 @@
       state.disconnected = !info.connected;
       state.connAddr = info.addr || "";
       if (info.connected && info.username) {
-        // 刷新页面时客户端核心仍在线：恢复界面，列表等后续推送补全。
+        // 刷新页面时客户端核心仍在线：恢复界面并拉在线用户列表，
+        // 聊天列表等后续推送补全。
         state.loggedIn = true;
         state.currentUser = info.username;
         els.authScreen.classList.remove("open");
+        refreshUsers();
       }
       renderAll();
       startEventStream();

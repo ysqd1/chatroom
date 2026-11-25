@@ -32,6 +32,8 @@ class Connection:
         self.addr = addr
         self.username: str | None = None
         self.logout_requested = False
+        self.kicked = False
+        self.close_reason = ""
         self._decoder = FrameDecoder()
         self._send_queue: queue.Queue[bytes | None] = queue.Queue()
         self._close_lock = threading.Lock()
@@ -70,17 +72,27 @@ class Connection:
             while True:
                 data = self.sock.recv(RECV_BUFFER_SIZE)
                 if not data:
+                    self.close_reason = "对端关闭了连接"
                     self.close()
                     return
                 for frame in self._decoder.feed(data):
                     self.server.dispatch_message(frame, self)
         except FrameTooLargeError:
+            self.close_reason = "帧长度超过上限"
             self.send_error("FRAME_TOO_LARGE", "帧长度超过上限，连接已关闭。")
             self.close()
         except FrameDecodeError:
+            self.close_reason = "帧不是合法的 JSON"
             self.send_error("BAD_JSON", "帧不是合法的 JSON，连接已关闭。")
             self.close()
+        except TimeoutError:
+            self.close_reason = (
+                f"心跳超时：超过 {self.server.config.heartbeat_timeout} "
+                "秒没有收到任何帧"
+            )
+            self.close()
         except OSError:
+            self.close_reason = "连接错误"
             self.close()
 
     def _run_sender(self) -> None:

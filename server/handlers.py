@@ -77,6 +77,7 @@ def _handle_login(
     old = server.register_online(username, conn)
     conn.username = username
     if old is not None and old is not conn:
+        old.kicked = True
         old.send_frame({"type": "KICKED", "reason": KICK_REASON})
         old.close()
     conn.send_frame(
@@ -106,9 +107,27 @@ def _handle_ping(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     conn.send_frame(reply)
 
 
+def _require_login(conn: "Connection", ref: Any) -> bool:
+    """需要登录的请求先过这里；未登录就发 ERROR 并返回 False。"""
+    if conn.username is None:
+        conn.send_error("NOT_LOGGED_IN", "请先登录。", ref)
+        return False
+    return True
+
+
+def _handle_list_users(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "online": server.online_names()})
+
+
 _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None]] = {
     "REGISTER": _handle_register,
     "LOGIN": _handle_login,
     "LOGOUT": _handle_logout,
     "PING": _handle_ping,
+    "LIST_USERS": _handle_list_users,
 }

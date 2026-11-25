@@ -29,9 +29,10 @@ python -m client --no-browser    # 不打开窗口（测试/排障用）
 - `server/`：服务器。
   - `config.py`：配置项与缺省值（监听地址、端口、心跳间隔、断线判定、撤回时限、模型三项）。
   - `store.py`：SQLite 数据模块，全在一把锁后面；密码 PBKDF2-HMAC-SHA256 加盐哈希；users/groups/members/messages 四张表。
-  - `app.py`：主模块。`ChatServer` 负责监听、accept、在线连接表和 USERS 推送。
-  - `connection.py`：每个连接一个读线程 + 发送队列 + 发送线程；读线程的 socket 超时就是断线判定时间。
-  - `handlers.py`：分发模块，按 type 调用处理逻辑；新消息类型在这里加一个函数并登记进 `_HANDLERS`。
+  - `app.py`：主模块。`ChatServer` 负责监听、accept、在线连接表和 USERS 推送；连接断开时在控制台写一行日志（正常退出、异常断线带原因、被挤下线）。
+  - `connection.py`：每个连接一个读线程 + 发送队列 + 发送线程；读线程的 socket 超时就是断线判定时间，断开原因记在 `close_reason` 上。
+  - `handlers.py`：分发模块，按 type 调用处理逻辑；新消息类型在这里加一个函数并登记进 `_HANDLERS`；需要登录的请求先过 `_require_login`。
+  - `log.py`：服务器控制台日志，带时间戳的单行打印。
 - `client/`：客户端。
   - `core.py`：客户端核心。持 socket、心跳（10 秒 PING，连续 3 次没回包就断线）、每 2 秒重连并自动重新登录（点“恢复连接”立即重试一次）、退出登录先发 LOGOUT、`request()` 按 ref 对应请求和应答。
   - `bridge.py`：本地网桥（只听 127.0.0.1，端口自动分配）。静态页面、`POST /api/request`、`GET /api/events`（SSE）、`POST /api/logout` 和 `POST /api/reconnect` 两控制接口。

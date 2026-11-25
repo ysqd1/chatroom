@@ -6,6 +6,7 @@ import threading
 from server.config import Config
 from server.connection import Connection
 from server.handlers import dispatch_message as _dispatch
+from server.log import log
 from server.store import Store
 
 
@@ -78,8 +79,22 @@ class ChatServer:
             if conn.username is not None and self._online.get(conn.username) is conn:
                 del self._online[conn.username]
                 removed = True
+        self._log_disconnect(conn)
         if removed:
             self.broadcast_users()
+
+    def _log_disconnect(self, conn: Connection) -> None:
+        """断线写进控制台日志：正常退出、异常断线和被挤下线各有一行。"""
+        if conn.kicked:
+            log(f"用户 {conn.username} 在别处登录，旧连接已关闭")
+        elif conn.username is None:
+            log(
+                f"连接 {conn.addr[0]}:{conn.addr[1]} 已断开（未登录）：{conn.close_reason}"
+            )
+        elif conn.logout_requested:
+            log(f"用户 {conn.username} 已退出登录，连接关闭")
+        else:
+            log(f"用户 {conn.username} 异常断线：{conn.close_reason}")
 
     def online_names(self) -> list[str]:
         with self._table_lock:
