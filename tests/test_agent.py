@@ -12,6 +12,7 @@ from typing import Any
 from tests.fake_model import FakeModel, text_response, tool_call_response
 from tests.harness import FrameClient, ServerFixture
 from tests.test_auth import login, register_and_login
+from tests.test_global_search import search_global
 from tests.test_group_chat import create_group, make_group, quiet, settle
 from tests.test_member_mgmt import add_members, invite_notice
 from tests.test_private_chat import open_private, send_private_message
@@ -394,9 +395,25 @@ class FinalReplyTests(ServerFixture):
         senders = [m["sender"] for m in result["messages"]]
         self.assertIn("Agent", senders, "Agent 的回复能被聊天内搜索找到")
 
+    def test_reply_is_searchable_globally(self) -> None:
+        send_text(self.alice, self.group_id, "@Agent 总结", ref=93)
+        _statuses, final = collect_flow(self.alice, self.group_id)
+        assert final is not None
+        quiet(self.alice, self.bob)
+
+        result = search_global(self.alice, "结论", 97)
+        self.assertEqual(result["type"], "SEARCH_RESULT")
+        hits = [m for m in result["messages"] if m["sender"] == "Agent"]
+        self.assertEqual(len(hits), 1, "Agent 的回复能被全局搜索找到")
+        hit = hits[0]
+        self.assertEqual(hit["text"], final["text"])
+        self.assertEqual(hit["group_id"], self.group_id)
+        self.assertEqual(hit["chat_name"], "测试群")
+
 
 class SearchToolTests(ServerFixture):
-    """search_history 也在服务器上真实执行，只搜当前聊天。"""
+    """search_history 也在服务器上真实执行：只搜当前聊天、默认最多 20
+    条、已撤回的消息和系统提示不出现在结果里。"""
 
     def test_search_tool_hits_only_current_chat(self) -> None:
         alice, _bob, _carol, group_id = make_group(self, "项目群")
@@ -422,6 +439,67 @@ class SearchToolTests(ServerFixture):
         self.assertNotIn("另一个群里的联调记录", texts, "模型读不到其他聊天")
         # 本群里带“记录”的可见消息只有部署记录一条（系统提示不进搜索）
         self.assertIn("1 条", statuses[1]["tool_call"]["summary"])
+
+    def test_search_tool_default_limit_is_20(self) -> None:
+        alice, _bob, _carol, group_id = make_group(self)
+        for index in range(25):
+            send_text(alice, group_id, f"待办词条 {index}", ref=100 + index)
+        quiet(alice)
+        model = attach_script_model(
+            self,
+            tool_call_response("search_history", {"keyword": "词条"}, call_id="call-1"),
+            text_response("找到了。"),
+        )
+
+        send_text(alice, group_id, "@Agent 找一下待办词条", ref=93)
+        statuses, _final = collect_flow(alice, group_id)
+
+        content = tool_result_of(model)
+        self.assertEqual(
+            len(content["messages"]), 20, "不传 limit 按默认值最多返回 20 条"
+        )
+        self.assertEqual(
+            statuses[1]["tool_call"]["args"], {"keyword": "词条", "limit": 20}
+        )
+        # 超出上限时优先保留最新的：最老的那几条不在结果里
+        texts = [m["text"] for m in content["messages"]]
+        self.assertIn("待办词条 24", texts)
+        self.assertNotIn("待办词条 0", texts)
+
+    def test_search_tool_excludes_recalled_messages_and_notices(self) -> None:
+        alice, _bob, _carol, group_id = make_group(self)
+        send_text(alice, group_id, "机密暗号要撤回", ref=91)
+        doomed_id = next_text_msg_id(alice)
+        recall_message(alice, group_id, doomed_id)
+        send_text(alice, group_id, "留下的暗号XYZ", ref=92)
+        quiet(alice)
+        model = attach_script_model(
+            self,
+            tool_call_response("search_history", {"keyword": "暗号"}, call_id="call-1"),
+            tool_call_response(
+                "search_history", {"keyword": "创建了群聊"}, call_id="call-2"
+            ),
+            text_response("好的。"),
+        )
+
+        send_text(alice, group_id, "@Agent 找暗号", ref=93)
+        statuses, _final = collect_flow(alice, group_id)
+
+        # 第一次搜索：撤回的那条不出现，只剩留下的和触发消息（可见匹配两条）
+        content = tool_result_of(model)
+        texts = [m["text"] for m in content["messages"]]
+        self.assertNotIn("机密暗号要撤回", texts, "已撤回的消息不返回")
+        self.assertEqual(len(texts), 2)
+        self.assertIn("留下的暗号XYZ", texts)
+        self.assertIn("@Agent 找暗号", texts)
+        # 第二次搜索：建群的系统提示不进搜索，命中 0 条
+        second_results = [
+            json.loads(m["content"])
+            for m in model.requests[2]["messages"]
+            if m.get("role") == "tool"
+        ]
+        self.assertEqual(second_results[-1]["messages"], [])
+        self.assertIn("命中 0 条", statuses[2]["tool_call"]["summary"])
 
 
 class ScopeTests(ServerFixture):
