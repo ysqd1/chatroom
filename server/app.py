@@ -136,7 +136,8 @@ class ChatServer:
         """
         entries: list[tuple[int, dict]] = []
         for group_id in self.store.user_group_ids(username):
-            last = self.store.last_message(group_id)
+            # 预览和排序都只看这个成员能看到的最后一条消息（可见记录）
+            last = self.store.last_visible_message(group_id, username)
             if last is None:
                 continue
             info = self.store.group_info(group_id)

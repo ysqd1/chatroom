@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS members (
     user_id INTEGER NOT NULL REFERENCES users(user_id),
     joined_at TEXT NOT NULL,
     last_read_msg_id INTEGER NOT NULL DEFAULT 0,
+    join_after_msg_id INTEGER NOT NULL DEFAULT 0,
     UNIQUE(group_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -92,6 +93,21 @@ class NotMemberError(StoreError):
     msg = "你不是这个群聊的成员。"
 
 
+class PrivateGroupError(StoreError):
+    """私聊的人数固定：不能拉人，也不能退群。"""
+
+    code = "PRIVATE_GROUP"
+
+    def __init__(self, action: str) -> None:
+        self.msg = f"私聊固定为两名成员，不能{action}。"
+        super().__init__(self.msg)
+
+
+class MembersAllInsideError(StoreError):
+    code = "ALL_INSIDE_GROUP"
+    msg = "所选用户均已在群内。"
+
+
 class MessageNotFoundError(StoreError):
     code = "MSG_NOT_FOUND"
     msg = "消息不存在。"
@@ -131,12 +147,22 @@ class Store:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.execute(
                 "INSERT OR IGNORE INTO users(username, password_hash, salt, created_at, is_agent)"
                 " VALUES(?, '', '', ?, 1)",
                 (AGENT_NAME, _now()),
             )
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """给旧库补上后来新增的列；新库建表时就带全了。"""
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(members)")}
+        if "join_after_msg_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE members"
+                " ADD COLUMN join_after_msg_id INTEGER NOT NULL DEFAULT 0"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -253,6 +279,99 @@ class Store:
             self._conn.commit()
             return group_id, True
 
+    def _require_member_locked(self, group_id: int, username: str) -> bool:
+        """锁内校验：群不存在抛 GroupNotFoundError，不是成员抛 NotMemberError。
+
+        返回这个群是否为私聊。和公开的 assert_group_member 相比，它让
+        add_members 这类“校验 + 读写”的操作能在同一把锁里完成。
+        """
+        row = self._conn.execute(
+            "SELECT is_private FROM groups WHERE group_id = ?", (group_id,)
+        ).fetchone()
+        if row is None:
+            raise GroupNotFoundError()
+        member = self._conn.execute(
+            "SELECT 1 FROM members WHERE group_id = ? AND user_id ="
+            " (SELECT user_id FROM users WHERE username = ?)",
+            (group_id, username),
+        ).fetchone()
+        if member is None:
+            raise NotMemberError()
+        return bool(row[0])
+
+    def add_members(self, group_id: int, requester: str, names: list[str]) -> list[str]:
+        """把列出的用户拉进群，返回实际新加入的用户名（按传入顺序）。
+
+        群不存在抛 GroupNotFoundError，发起人不是成员抛 NotMemberError，
+        私聊抛 PrivateGroupError。用户名不存在的抛 UserNotFoundError，
+        一个都不会加；Agent 和已经在群里的跳过；全都已在群里时抛
+        MembersAllInsideError。新成员从加入那一刻起才能看到之后的消息：
+        成员行记下加入时群里已有的最大消息编号，拉记录按它过滤。
+        """
+        with self._lock:
+            self._require_member_locked(group_id, requester)
+            row = self._conn.execute(
+                "SELECT is_private FROM groups WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            assert row is not None
+            if row[0]:
+                raise PrivateGroupError("拉人")
+            added: list[str] = []
+            user_ids: list[int] = []
+            for name in dict.fromkeys(names):
+                user = self._conn.execute(
+                    "SELECT user_id, is_agent FROM users WHERE username = ?",
+                    (name,),
+                ).fetchone()
+                if user is None:
+                    raise UserNotFoundError(name)
+                if user[1]:
+                    continue  # Agent 是每个聊天的虚拟成员，不占成员行
+                inside = self._conn.execute(
+                    "SELECT 1 FROM members WHERE group_id = ? AND user_id = ?",
+                    (group_id, user[0]),
+                ).fetchone()
+                if inside is not None:
+                    continue
+                added.append(name)
+                user_ids.append(int(user[0]))
+            if not added:
+                raise MembersAllInsideError()
+            last = self._conn.execute(
+                "SELECT MAX(msg_id) FROM messages WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            join_after = int(last[0]) if last is not None and last[0] else 0
+            now = _now()
+            self._conn.executemany(
+                "INSERT INTO members(group_id, user_id, joined_at,"
+                " last_read_msg_id, join_after_msg_id) VALUES(?, ?, ?, 0, ?)",
+                [(group_id, user_id, now, join_after) for user_id in user_ids],
+            )
+            self._conn.commit()
+        return added
+
+    def leave_group(self, group_id: int, username: str) -> None:
+        """退群：删掉成员行，成员身份就此结束。
+
+        群不存在抛 GroupNotFoundError，不是成员抛 NotMemberError，
+        私聊抛 PrivateGroupError。退群后重新被拉进来，可见记录从
+        重进那一刻重新算起。
+        """
+        with self._lock:
+            self._require_member_locked(group_id, username)
+            row = self._conn.execute(
+                "SELECT is_private FROM groups WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            assert row is not None
+            if row[0]:
+                raise PrivateGroupError("退群")
+            self._conn.execute(
+                "DELETE FROM members WHERE group_id = ? AND user_id ="
+                " (SELECT user_id FROM users WHERE username = ?)",
+                (group_id, username),
+            )
+            self._conn.commit()
+
     def post_message(
         self, group_id: int, sender: str, kind: str, text: str
     ) -> dict[str, Any]:
@@ -294,6 +413,23 @@ class Store:
         if row is None:
             raise NotMemberError()
 
+    def _member_filter_locked(self, group_id: int, username: str) -> int:
+        """锁内校验成员身份，返回可见记录的下界（编号大于它的才可见）。
+
+        群不存在抛 GroupNotFoundError，不是成员抛 NotMemberError。
+        成员的可见记录从最近一次加入之后算起，成员行上的
+        join_after_msg_id 就是加入时群里已有的最大消息编号。
+        """
+        self._require_member_locked(group_id, username)
+        row = self._conn.execute(
+            "SELECT members.join_after_msg_id FROM members"
+            " JOIN users ON users.user_id = members.user_id"
+            " WHERE members.group_id = ? AND users.username = ?",
+            (group_id, username),
+        ).fetchone()
+        assert row is not None
+        return int(row[0])
+
     def history(
         self,
         group_id: int,
@@ -304,29 +440,33 @@ class Store:
     ) -> list[dict[str, Any]]:
         """拉一个群的一页聊天记录，按时间正序返回，只给成员看。
 
-        带 after 取编号大于它的消息；带 before 取编号小于它的最后 limit
-        条（向上翻页）；都不带取最近的 limit 条。
+        只返回这个成员的可见记录：最近一次加入之后产生的消息。带 after
+        取编号大于它的消息；带 before 取编号小于它的最后 limit 条（向上
+        翻页）；都不带取最近的 limit 条。
         """
-        self.assert_group_member(group_id, username)
         with self._lock:
+            join_after = self._member_filter_locked(group_id, username)
             if after is not None:
                 rows = self._conn.execute(
                     "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
-                    " WHERE group_id = ? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?",
-                    (group_id, after, limit),
+                    " WHERE group_id = ? AND msg_id > ?"
+                    " ORDER BY msg_id ASC LIMIT ?",
+                    (group_id, max(after, join_after), limit),
                 ).fetchall()
             elif before is not None:
                 rows = self._conn.execute(
                     "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
-                    " WHERE group_id = ? AND msg_id < ? ORDER BY msg_id DESC LIMIT ?",
-                    (group_id, before, limit),
+                    " WHERE group_id = ? AND msg_id < ? AND msg_id > ?"
+                    " ORDER BY msg_id DESC LIMIT ?",
+                    (group_id, before, join_after, limit),
                 ).fetchall()
                 rows.reverse()
             else:
                 rows = self._conn.execute(
                     "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
-                    " WHERE group_id = ? ORDER BY msg_id DESC LIMIT ?",
-                    (group_id, limit),
+                    " WHERE group_id = ? AND msg_id > ?"
+                    " ORDER BY msg_id DESC LIMIT ?",
+                    (group_id, join_after, limit),
                 ).fetchall()
                 rows.reverse()
         return [self._row_to_msg(row) for row in rows]
@@ -423,6 +563,19 @@ class Store:
                 "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
                 " WHERE group_id = ? ORDER BY msg_id DESC LIMIT 1",
                 (group_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_msg(row)
+
+    def last_visible_message(
+        self, group_id: int, username: str
+    ) -> dict[str, Any] | None:
+        """username 在这个群里能看到的最新一条消息；还没有可见消息时是 None。"""
+        with self._lock:
+            join_after = self._member_filter_locked(group_id, username)
+            row = self._conn.execute(
+                "SELECT msg_id, sender, kind, text, ts, recalled FROM messages"
+                " WHERE group_id = ? AND msg_id > ? ORDER BY msg_id DESC LIMIT 1",
+                (group_id, join_after),
             ).fetchone()
         return None if row is None else self._row_to_msg(row)
 

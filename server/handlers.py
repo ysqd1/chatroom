@@ -228,6 +228,81 @@ def _handle_open_private(
     )
 
 
+def _handle_add_members(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """拉人：把勾选的用户加进群，发系统提示并推 GROUPS。
+
+    拒绝时（非成员、群或用户不存在、私聊、所选用户都已在群里）什么
+    都不变。成功后系统提示“某某 邀请 甲、乙 加入了群聊”发给包括新
+    成员在内的全部在线成员，被拉进来的人随 GROUPS 立刻看到这个群。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    requester = conn.username
+    assert requester is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    members = msg.get("members")
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    if (
+        not isinstance(members, list)
+        or not members
+        or not all(isinstance(member, str) for member in members)
+    ):
+        conn.send_error("INVALID_INPUT", "请至少选择一名用户。", ref)
+        return
+    try:
+        added = server.store.add_members(group_id, requester, members)
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{requester} 邀请 {'、'.join(added)} 加入了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id})
+    everyone = server.store.member_names(group_id)
+    server.deliver_to_users(everyone, message_frame(group_id, notice))
+    server.push_chats(everyone)
+
+
+def _handle_leave_group(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """退群：删掉发起人的成员行，发系统提示给留下的人。
+
+    退群的人不再收到这个群的消息，系统提示也只发给留下的在线成员；
+    他的聊天列表靠紧随其后的 GROUPS 推送把群去掉。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    try:
+        server.store.leave_group(group_id, username)
+        name = server.store.group_info(group_id)
+        assert name is not None  # 群行不会被删除，退群后仍在
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{username} 退出了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame(
+        {"type": "ACK", "ref": ref, "group_id": group_id, "name": name["name"]}
+    )
+    remaining = server.store.member_names(group_id)
+    server.deliver_to_users(remaining, message_frame(group_id, notice))
+    server.push_chats([*remaining, username])
+
+
 def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) -> None:
     ref = msg.get("ref")
     if not _require_login(conn, ref):
@@ -345,6 +420,8 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "LIST_USERS": _handle_list_users,
     "CREATE_GROUP": _handle_create_group,
     "OPEN_PRIVATE": _handle_open_private,
+    "ADD_MEMBERS": _handle_add_members,
+    "LEAVE_GROUP": _handle_leave_group,
     "SEND": _handle_send,
     "RECALL": _handle_recall,
     "GET_HISTORY": _handle_get_history,

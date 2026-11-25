@@ -11,7 +11,10 @@
 // 工单（07）接上：撤回。自己发的消息悬停出现“撤回”，超过时限显示
 // “已超过 2 分钟”；点撤回发 RECALL，服务器推 RECALLED 后消息在所有人
 // 界面上替换成一行灰色小字，聊天列表预览由 GROUPS 推送更新。
-// 后面的票在这份脚本上继续接：成员管理、未读数、搜索、Agent。
+// 工单（05）接上：群聊详情抽屉里的“+ 拉人”和“退群”（ADD_MEMBERS、
+// LEAVE_GROUP）。拉人弹窗只列不在群里的用户；退群确认后关抽屉、切到
+// 下一个聊天。系统提示、新成员进聊天列表都由服务器的 MSG / GROUPS 推送完成。
+// 后面的票在这份脚本上继续接：未读数、搜索、Agent。
 (function () {
   "use strict";
 
@@ -41,6 +44,9 @@
     "profilePopover", "popoverUsername", "popoverConnState", "logoutBtn",
     "createGroupModal", "newGroupName", "createGroupMemberList", "selectedMemberCount",
     "createGroupError", "cancelCreateGroupBtn", "confirmCreateGroupBtn",
+    "addMembersModal", "addMembersList", "addMembersError",
+    "cancelAddMembersBtn", "confirmAddMembersBtn",
+    "leaveGroupModal", "leaveGroupDesc", "cancelLeaveGroupBtn", "confirmLeaveGroupBtn",
     "globalSearchInput",
   ].forEach(function (id) {
     els[id] = document.getElementById(id);
@@ -762,8 +768,8 @@
 
   // --- 聊天详情抽屉 ---
 
-  // Agent 出现在每个聊天的成员列表里，标“AI 虚拟成员”；私聊的抽屉没有
-  // 拉人和退群按钮（工单 05 给群聊抽屉接上这两个操作）。
+  // Agent 出现在每个聊天的成员列表里，标“AI 虚拟成员”。群聊的抽屉带
+  // “+ 拉人”和底部的“退群”；私聊固定两名成员，没有这两个按钮。
   function renderDrawer() {
     var chat = getChat(state.activeChatId);
     if (!chat || !state.drawerOpen) {
@@ -795,12 +801,33 @@
 
     els.drawerBody.innerHTML =
       '<div class="drawer-section">' +
-      '<div class="drawer-section-title"><span>成员列表（' + humanNames.length + ' 人）</span></div>' +
+      '<div class="drawer-section-title"><span>成员列表（' + humanNames.length + ' 人）</span>' +
+      (chat.is_private
+        ? ""
+        : '<button type="button" class="btn-mini secondary" id="drawerAddMembersBtn">+ 拉人</button>') +
+      "</div>" +
       '<div style="display:flex;flex-direction:column;gap:2px;">' + rows + "</div>" +
       (chat.is_private
         ? '<div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">私聊固定为两名成员，不可拉人或退群。</div>'
         : "") +
-      "</div>";
+      "</div>" +
+      (chat.is_private
+        ? ""
+        : '<div class="drawer-section" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--border);">' +
+          '<button type="button" class="btn-danger" id="drawerLeaveGroupBtn">退群</button>' +
+          "</div>");
+
+    var addBtn = document.getElementById("drawerAddMembersBtn");
+    if (addBtn) addBtn.addEventListener("click", openAddMembersModal);
+
+    var leaveBtn = document.getElementById("drawerLeaveGroupBtn");
+    if (leaveBtn) {
+      leaveBtn.addEventListener("click", function () {
+        els.leaveGroupDesc.textContent =
+          "确认退出「" + chatDisplayName(chat) + "」吗？退群后将不再收到该群消息。";
+        els.leaveGroupModal.classList.add("open");
+      });
+    }
   }
 
   function handleRecallMessage(chat, msgId) {
@@ -977,6 +1004,114 @@
     });
   }
 
+  // --- 拉人与退群 ---
+
+  function showAddMembersError(msg) {
+    els.addMembersError.textContent = msg;
+    els.addMembersError.classList.add("show");
+  }
+
+  function openAddMembersModal() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+    els.addMembersError.classList.remove("show");
+    els.addMembersList.innerHTML = "";
+    els.addMembersModal.classList.add("open");
+
+    apiRequest("LIST_USERS").then(function (result) {
+      if (!result.ok) {
+        showAddMembersError(result.msg || "拉取用户列表失败。");
+        return;
+      }
+      var users = result.data.users || [];
+      users.forEach(function (u) {
+        state.allUsers[u.username] = u.online;
+      });
+      // 只列不在群里的用户；聊天列表的 members 本来就不含自己
+      var candidates = users.filter(function (u) {
+        return (
+          u.username !== state.currentUser &&
+          (chat.members || []).indexOf(u.username) === -1
+        );
+      });
+      els.addMembersList.innerHTML = "";
+      if (!candidates.length) {
+        els.addMembersList.innerHTML =
+          '<div style="padding:14px;text-align:center;font-size:12.5px;color:var(--text-secondary);">所有用户均已在群内</div>';
+        return;
+      }
+      candidates.forEach(function (u) {
+        var label = document.createElement("label");
+        label.className = "check-item";
+        label.innerHTML =
+          '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
+          '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
+          '<span style="font-size:11.5px;color:' +
+          (u.online ? "var(--status-online)" : "var(--text-muted)") +
+          ';">' +
+          (u.online ? "在线" : "离线") +
+          "</span>";
+        els.addMembersList.appendChild(label);
+      });
+    });
+  }
+
+  function confirmAddMembers() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+    var selected = Array.from(
+      els.addMembersList.querySelectorAll("input:checked")
+    ).map(function (input) {
+      return input.value;
+    });
+    els.addMembersError.classList.remove("show");
+    if (!selected.length) {
+      showAddMembersError("请至少选择一名用户。");
+      return;
+    }
+
+    els.confirmAddMembersBtn.disabled = true;
+    apiRequest("ADD_MEMBERS", { group_id: chat.group_id, members: selected }).then(
+      function (result) {
+        els.confirmAddMembersBtn.disabled = false;
+        if (!result.ok) {
+          showAddMembersError(result.msg || "拉人失败，请重试。");
+          return;
+        }
+        els.addMembersModal.classList.remove("open");
+        showToast("已拉入 " + selected.join("、"));
+        // 系统提示和聊天列表的更新由 MSG / GROUPS 推送完成
+        renderAll();
+      }
+    );
+  }
+
+  function confirmLeaveGroup() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+
+    els.confirmLeaveGroupBtn.disabled = true;
+    apiRequest("LEAVE_GROUP", { group_id: chat.group_id }).then(function (result) {
+      els.confirmLeaveGroupBtn.disabled = false;
+      if (!result.ok) {
+        showToast(result.msg || "退群失败，请重试。");
+        return;
+      }
+      els.leaveGroupModal.classList.remove("open");
+      state.drawerOpen = false;
+      // 退群后不再收到这个群的消息，本地缓存和聊天列表条目一并作废；
+      // 服务器随后推送的 GROUPS 里也不会再有它
+      delete state.messages[chat.group_id];
+      var index = state.chats.indexOf(chat);
+      if (index !== -1) state.chats.splice(index, 1);
+      if (state.activeChatId === chat.group_id) {
+        state.activeChatId = state.chats.length ? state.chats[0].group_id : null;
+      }
+      showToast("已退出「" + chatDisplayName(chat) + "」");
+      renderAll(true);
+    });
+  }
+
   // --- 事件绑定 ---
 
   els.navChatsBtn.addEventListener("click", function () {
@@ -1054,6 +1189,16 @@
     els.createGroupModal.classList.remove("open");
   });
   els.confirmCreateGroupBtn.addEventListener("click", confirmCreateGroup);
+
+  els.cancelAddMembersBtn.addEventListener("click", function () {
+    els.addMembersModal.classList.remove("open");
+  });
+  els.confirmAddMembersBtn.addEventListener("click", confirmAddMembers);
+
+  els.cancelLeaveGroupBtn.addEventListener("click", function () {
+    els.leaveGroupModal.classList.remove("open");
+  });
+  els.confirmLeaveGroupBtn.addEventListener("click", confirmLeaveGroup);
 
   els.toggleDrawerBtn.addEventListener("click", function () {
     state.drawerOpen = !state.drawerOpen;
