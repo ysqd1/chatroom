@@ -12,6 +12,7 @@ GROUPS 推送，断言前先消费掉（make_group 里已经收干净）。
 from tests.harness import FrameClient, ServerFixture
 from tests.test_auth import login, register, register_and_login
 from tests.test_group_chat import make_group, next_chats, quiet
+from tests.test_member_mgmt import add_members
 from tests.test_private_chat import open_private
 from tests.test_recall import send_message
 
@@ -97,6 +98,45 @@ class ChatListUnreadTests(ServerFixture):
             self.assertEqual(chats[0]["group_id"], group_id)
             self.assertEqual(chats[0]["unread"], 4)
             self.assertEqual(chats[0]["last_read_msg_id"], 0)
+
+
+class VisibleRecordUnreadTests(ServerFixture):
+    """未读数只在可见记录里数：被拉进已有消息的群，加入前的不算。"""
+
+    def test_added_member_unread_counts_only_messages_after_joining(self) -> None:
+        alice, bob, _carol, group_id = make_group(self)
+        send_message(alice, group_id, "进群前一", 20)
+        send_message(alice, group_id, "进群前二", 21)
+        quiet(alice, bob)
+
+        # 甲把一直在线的丁拉进群：成员行记下加入时已有的最大消息编号
+        dave = self.make_client()
+        register_and_login(dave, "丁")
+        quiet(dave)
+        ack = add_members(alice, group_id, ["丁"], ref=30)
+        self.assertEqual(ack["type"], "ACK")
+        # 拉人提示和各自的 GROUPS 收干净
+        quiet(alice, bob, dave)
+
+        # 丁重新登录：登录下发的聊天列表里，未读只算加入之后的消息
+        # （拉人提示一条），加入前的建群提示和两条消息不算
+        again = self.make_client()
+        chats = login(again, "丁")["chats"]
+        self.assertEqual(len(chats), 1)
+        self.assertEqual(chats[0]["group_id"], group_id)
+        self.assertEqual(chats[0]["unread"], 1)
+        self.assertEqual(chats[0]["last_read_msg_id"], 0)
+
+        # 补看：从已读位置拉回来的也只有加入后的消息
+        messages = get_history_after(again, group_id, 0, ref=40)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["kind"], "notice")
+
+        # 全部显示之后标记已读，未读清零
+        result = mark_read(again, group_id, messages[-1]["msg_id"], 41)
+        self.assertEqual(result["type"], "ACK")
+        chats = next_chats(again)
+        self.assertEqual(chats[0]["unread"], 0)
 
 
 class MarkReadTests(ServerFixture):

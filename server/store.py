@@ -809,14 +809,15 @@ class Store:
     def unread_count(self, group_id: int, username: str) -> int:
         """未读数：可见记录里已读位置之后的消息数量。
 
-        不是成员或还没有消息时是 0。成员加入前的消息不算（可见记录的
-        边界由加入时间决定，目前的成员都是从建群就在，所以这里的计数
-        就是已读位置之后的全部消息）。
+        可见记录的下界是成员行的 join_after_msg_id（加入时群里已有的最大
+        消息编号），所以计数是既大于已读位置、也大于加入位置的消息。
+        不是成员或还没有消息时是 0。
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE group_id = ? AND msg_id >"
-                " COALESCE((SELECT members.last_read_msg_id FROM members"
+                " COALESCE((SELECT MAX(members.last_read_msg_id,"
+                "  members.join_after_msg_id) FROM members"
                 "  JOIN users ON users.user_id = members.user_id"
                 "  WHERE members.group_id = ? AND users.username = ?), 0)",
                 (group_id, group_id, username),
