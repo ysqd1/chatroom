@@ -4,6 +4,7 @@ import socket
 import threading
 from typing import Any
 
+from server.agent import AgentRunner
 from server.config import Config
 from server.connection import Connection
 from server.handlers import dispatch_message as _dispatch
@@ -35,6 +36,7 @@ class ChatServer:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.store = Store(config.db_path)
+        self.agent = AgentRunner(self)
         self._online: dict[str, Connection] = {}
         self._connections: set[Connection] = set()
         self._table_lock = threading.Lock()
@@ -67,6 +69,7 @@ class ChatServer:
             conn.close(notify_server=False)
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2)
+        self.agent.shutdown()
         self.store.close()
 
     @property
@@ -136,7 +139,8 @@ class ChatServer:
         """
         entries: list[tuple[int, dict]] = []
         for group_id in self.store.user_group_ids(username):
-            last = self.store.last_message(group_id)
+            # 预览和排序都只看这个成员能看到的最后一条消息（可见记录）
+            last = self.store.last_visible_message(group_id, username)
             if last is None:
                 continue
             info = self.store.group_info(group_id)

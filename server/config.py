@@ -23,6 +23,7 @@ class Config:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    model_timeout: int = 60
     db_path: str = str(Path("data") / "chatroom.db")
 
 

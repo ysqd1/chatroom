@@ -5,6 +5,8 @@
 GROUPS 推送，断言前先消费掉。
 """
 
+from typing import Any
+
 from tests.harness import FrameClient, ServerFixture
 from tests.test_auth import login, register_and_login
 
@@ -240,6 +242,74 @@ class SendTests(ServerFixture):
         error = client.recv_frame()
         self.assertEqual(error["type"], "ERROR")
         self.assertEqual(error["code"], "NOT_LOGGED_IN")
+
+
+class OutOfRangeIdTests(ServerFixture):
+    """编号字段超出 SQLite 整数范围时按 INVALID_INPUT 拒绝，不断开连接。
+
+    超范围的整数直通绑定参数会抛 OverflowError（不属于 sqlite3.Error），
+    读线程会带着异常死掉、连接不被关闭，用户残留在在线表里；所以入口
+    处先把超范围的值拒掉。
+    """
+
+    def send_and_expect_invalid_input(
+        self, client: FrameClient, frame: dict[str, Any]
+    ) -> None:
+        """发一帧，断言它对应的应答是 INVALID_INPUT。"""
+        client.send_frame(frame)
+        error = client.recv_until(
+            lambda f: f["type"] in ("ACK", "ERROR") and f.get("ref") == frame["ref"]
+        )
+        self.assertEqual(error["type"], "ERROR", frame["type"])
+        self.assertEqual(error["code"], "INVALID_INPUT", frame["type"])
+
+    def test_out_of_range_ids_are_rejected_and_connection_stays_alive(self) -> None:
+        alice, _bob, _carol, group_id = make_group(self)
+        huge = 2**63
+        cases: list[dict[str, Any]] = [
+            {"type": "SEND", "group_id": huge, "text": "喂", "ref": 26},
+            {"type": "RECALL", "group_id": huge, "msg_id": 1, "ref": 27},
+            {"type": "RECALL", "group_id": group_id, "msg_id": huge, "ref": 28},
+            {"type": "GET_HISTORY", "group_id": huge, "ref": 29},
+            {
+                "type": "SEARCH",
+                "scope": "chat",
+                "group_id": huge,
+                "keyword": "喂",
+                "ref": 30,
+            },
+            {"type": "ADD_MEMBERS", "group_id": huge, "members": ["乙"], "ref": 31},
+            {"type": "LEAVE_GROUP", "group_id": huge, "ref": 32},
+        ]
+        for frame in cases:
+            self.send_and_expect_invalid_input(alice, frame)
+
+        # 可选字段超范围时视同未提供，请求照常成功：
+        # limit 回落到默认值，before 视同没有游标
+        alice.send_frame(
+            {"type": "GET_HISTORY", "group_id": group_id, "limit": huge, "ref": 33}
+        )
+        ack = alice.recv_until(
+            lambda f: f["type"] in ("ACK", "ERROR") and f.get("ref") == 33
+        )
+        self.assertEqual(ack["type"], "ACK")
+        alice.send_frame(
+            {"type": "GET_HISTORY", "group_id": group_id, "before": huge, "ref": 34}
+        )
+        ack = alice.recv_until(
+            lambda f: f["type"] in ("ACK", "ERROR") and f.get("ref") == 34
+        )
+        self.assertEqual(ack["type"], "ACK")
+
+        # 连接还活着：正常的消息照常发出和送达（读线程没有死掉）
+        alice.send_frame(
+            {"type": "SEND", "group_id": group_id, "text": "还在", "ref": 35}
+        )
+        ack = alice.recv_until(
+            lambda f: f["type"] in ("ACK", "ERROR") and f.get("ref") == 35
+        )
+        self.assertEqual(ack["type"], "ACK")
+        self.assertEqual(alice.recv_until(lambda f: f["type"] == "MSG")["text"], "还在")
 
 
 class HistoryTests(ServerFixture):

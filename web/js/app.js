@@ -11,11 +11,24 @@
 // 工单（07）接上：撤回。自己发的消息悬停出现“撤回”，超过时限显示
 // “已超过 2 分钟”；点撤回发 RECALL，服务器推 RECALLED 后消息在所有人
 // 界面上替换成一行灰色小字，聊天列表预览由 GROUPS 推送更新。
+// 工单（05）接上：群聊详情抽屉里的“+ 拉人”和“退群”（ADD_MEMBERS、
+// LEAVE_GROUP）。拉人弹窗只列不在群里的用户；退群确认后关抽屉、切到
+// 下一个聊天。系统提示、新成员进聊天列表都由服务器的 MSG / GROUPS 推送完成。
+// 工单（08）接上：聊天内搜索。顶部按钮展开搜索条，关键词发给服务器的
+// SEARCH（scope=chat）；命中按“第几条 / 共几条”展示，上一条/下一条循环
+// 跳转，命中的消息在消息流里高亮、当前那条滚动到可见位置并闪一下，
+// 还没加载的命中先翻页加载出来再定位，关闭搜索条后高亮消失。
+// 工单（10）接上：Agent。AGENT_STATUS 推送驱动消息流末尾的处理中那一行
+// （脉冲圆点、“Agent 正在处理 @某某的请求”、当前阶段、已发生的工具调用，
+// done 后消失）；Agent 的回复（MSG kind=agent）按 Markdown 渲染，名字旁
+// 有 AI 标记、上方“回复 @发起人”，下方的工具调用过程默认收起、点开看
+// 每一步的序号、工具名、可读范围内标记、耗时、参数和结果摘要，代码块带
+// 复制按钮。所有来自服务器的内容插入页面前都先转义。
 // 工单（06）接上：未读数与已读。聊天列表的未读绿色圆标（超过 99 显示
 // “99+”）、导航栏的未读总数、“未读”筛选；打开聊天时把已读位置之后的
 // 全部未读分批取回、全部显示后才发 MARK_READ；停留在聊天里时每条新消息
 // 显示出来就立即标记已读，正打开的聊天不显示未读数的短暂跳动。
-// 后面的票在这份脚本上继续接：成员管理、搜索、Agent。
+// 后面的票在这份脚本上继续接：验收流程测试与整体联调。
 (function () {
   "use strict";
 
@@ -41,13 +54,17 @@
     "reconnectBanner", "reconnectNowBtn",
     "chatHeader", "messagesViewport", "messagesColumn", "composerDock", "emptyChatState",
     "activeChatAvatar", "activeChatName", "activeChatMeta",
+    "toggleInChatSearchBtn", "inChatSearchBar", "inChatSearchInput", "inChatMatchCount",
+    "inChatPrevBtn", "inChatNextBtn", "closeInChatSearchBtn",
     "messageInput", "sendBtn", "charCounter", "insertAtAgentBtn",
     "toggleDrawerBtn", "infoDrawer", "drawerBackdrop", "drawerTitle", "drawerBody",
     "closeDrawerBtn",
     "profilePopover", "popoverUsername", "popoverConnState", "logoutBtn",
     "createGroupModal", "newGroupName", "createGroupMemberList", "selectedMemberCount",
     "createGroupError", "cancelCreateGroupBtn", "confirmCreateGroupBtn",
-    "globalSearchInput",
+    "addMembersModal", "addMembersList", "addMembersError",
+    "cancelAddMembersBtn", "confirmAddMembersBtn",
+    "leaveGroupModal", "leaveGroupDesc", "cancelLeaveGroupBtn", "confirmLeaveGroupBtn",
   ].forEach(function (id) {
     els[id] = document.getElementById(id);
   });
@@ -58,6 +75,9 @@
     navTab: "chats", // 'chats' | 'contacts'
     chatFilter: "all", // 'all' | 'unread' | 'private' | 'group'
     globalSearch: "",
+    // 全局搜索：结果来自服务器的 SEARCH_RESULT（scope=global），分三段；
+    // 带 keyword，应答回来时和输入框比对，快速输入时旧应答不串台
+    globalSearchResults: null,
     disconnected: true,
     connAddr: "",
     users: [], // 在线用户的用户名列表
@@ -67,6 +87,14 @@
     activeChatId: null,
     drawerOpen: false,
     authMode: "login",
+    // 聊天内搜索：命中列表来自服务器的 SEARCH_RESULT，按时间倒序
+    inChatSearchOpen: false,
+    inChatSearchKeyword: "",
+    inChatMatchIds: [],
+    inChatMatchIndex: 0,
+    // Agent：正在处理的任务按聊天分组，工具调用过程的展开状态按消息编号记
+    processingByChat: {},
+    openTraces: {},
   };
 
   // --- 小工具 ---
@@ -85,6 +113,15 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // 先转义再把命中的关键词包上 <mark>，与参考稿的 highlightText 一致
+  function highlightText(text, keyword) {
+    var safe = escapeHtml(text);
+    if (!keyword) return safe;
+    var escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var re = new RegExp("(" + escapedKeyword + ")", "gi");
+    return safe.replace(re, '<mark class="hl">$1</mark>');
   }
 
   function formatTime(ts) {
@@ -214,6 +251,8 @@
       handleIncomingMessage(event);
     } else if (type === "RECALLED") {
       handleRecalledNotice(event);
+    } else if (type === "AGENT_STATUS") {
+      handleAgentStatus(event);
     } else if (type === "CONN") {
       state.disconnected = !event.connected;
       state.connAddr = event.addr || "";
@@ -265,6 +304,49 @@
     }
   }
 
+  // --- Agent 任务的处理中提示 ---
+
+  // AGENT_STATUS 四个阶段在界面上的文字（spec：scope、tool、generate、done）
+  var AGENT_STAGE_TEXT = {
+    scope: "正在校验当前聊天的可读范围…",
+    tool: "正在调用工具读取聊天记录…",
+    generate: "正在生成回复…",
+  };
+
+  function handleAgentStatus(event) {
+    var chatId = event.group_id;
+    if (chatId == null || !state.loggedIn) return;
+    if (event.stage === "done") {
+      // 任务结束：这一行消失
+      var list = state.processingByChat[chatId] || [];
+      state.processingByChat[chatId] = list.filter(function (t) {
+        return t.taskId !== event.task_id;
+      });
+      if (chatId === state.activeChatId) renderChat(false);
+      return;
+    }
+    if (!state.processingByChat[chatId]) state.processingByChat[chatId] = [];
+    var tasks = state.processingByChat[chatId];
+    var task = null;
+    tasks.forEach(function (t) {
+      if (t.taskId === event.task_id) task = t;
+    });
+    var isNew = false;
+    if (!task) {
+      task = { taskId: event.task_id, sender: event.initiator, stage: "", steps: [] };
+      tasks.push(task);
+      isNew = true;
+    }
+    if (event.stage === "tool" && event.tool_call) {
+      var call = event.tool_call;
+      task.steps.push(call.tool + "(" + JSON.stringify(call.args) + ") → " + call.summary);
+    }
+    task.stage = AGENT_STAGE_TEXT[event.stage] || event.stage;
+    if (chatId === state.activeChatId) {
+      renderChat(isNew);
+    }
+  }
+
   // --- 聊天记录 ---
 
   function loadHistory(chatId, before, callback) {
@@ -272,6 +354,9 @@
     if (before) fields.before = before;
     apiRequest("GET_HISTORY", fields).then(function (result) {
       if (!result.ok) {
+        // 失败也要把 loading 复位，不然这个聊天的加载和翻页被永久挡住
+        var thread = state.messages[chatId];
+        if (thread) thread.loading = false;
         showToast(result.msg || "拉取聊天记录失败。");
         return;
       }
@@ -279,10 +364,37 @@
     });
   }
 
-  function selectChat(chatId) {
+  // 向上拉一页更早的消息：去重后插到最前面，按这一页的条数更新 hasMore。
+  // loadOlderMessages 和 locateMatch 共用；拉取失败时 loadHistory 已把
+  // loading 复位，onLoaded 不会被调用。
+  function prependOlderMessages(chatId, onLoaded) {
+    var thread = threadFor(chatId);
+    thread.loading = true;
+    var oldest = thread.list.length ? thread.list[0].msg_id : null;
+    loadHistory(chatId, oldest, function (messages) {
+      thread.loading = false;
+      if (state.activeChatId !== chatId) return;
+      if (messages.length) {
+        messages.reverse().forEach(function (m) {
+          if (!thread.ids[m.msg_id]) {
+            thread.ids[m.msg_id] = true;
+            thread.list.unshift(m);
+          }
+        });
+      }
+      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+      onLoaded(messages);
+    });
+  }
+
+  // jumpMsgId：打开后定位到这条消息并高亮一下（全局搜索的消息记录点进来用）。
+  // 命中的消息比首页更早时，locateMatch 会向上翻页把它找出来
+  function selectChat(chatId, jumpMsgId) {
     if (!getChat(chatId)) return;
     state.activeChatId = chatId;
     state.navTab = "chats";
+    // 换一个聊天，搜索条收起、上一次的高亮不再保留
+    clearInChatSearch();
     renderChrome();
     renderSidebar();
     renderDrawer();
@@ -299,14 +411,22 @@
         });
         thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
         thread.loaded = true;
-        renderChat(true);
+        if (jumpMsgId && !thread.ids[jumpMsgId]) {
+          locateMatch(jumpMsgId);
+          return;
+        }
+        renderChat(true, jumpMsgId);
         // 打开聊天先补齐全部未读，都显示出来之后才标记已读
         catchUpUnread(chatId);
       });
       renderChat(false);
       return;
     }
-    renderChat(true);
+    if (jumpMsgId && thread.loaded && !thread.ids[jumpMsgId]) {
+      locateMatch(jumpMsgId);
+      return;
+    }
+    renderChat(true, jumpMsgId);
     // 之前打开过的聊天再回来，也补一次未读（比如切换期间别人发了消息）
     catchUpUnread(chatId);
   }
@@ -387,24 +507,10 @@
     if (!thread.loaded || thread.loading || !thread.hasMore) return;
     if (els.messagesViewport.scrollTop > 60) return;
     var viewport = els.messagesViewport;
-    thread.loading = true;
     var prevHeight = viewport.scrollHeight;
     var prevTop = viewport.scrollTop;
-    var oldest = thread.list.length ? thread.list[0].msg_id : null;
-    loadHistory(chatId, oldest, function (messages) {
-      thread.loading = false;
-      if (state.activeChatId !== chatId) return;
-      if (!messages.length) {
-        thread.hasMore = false;
-        return;
-      }
-      messages.reverse().forEach(function (m) {
-        if (!thread.ids[m.msg_id]) {
-          thread.ids[m.msg_id] = true;
-          thread.list.unshift(m);
-        }
-      });
-      thread.hasMore = messages.length >= HISTORY_PAGE_SIZE;
+    prependOlderMessages(chatId, function (messages) {
+      if (!messages.length) return;
       renderChat(false);
       // 保持视口里原来的内容不跳动
       viewport.scrollTop = viewport.scrollHeight - prevHeight + prevTop;
@@ -533,8 +639,11 @@
     state.allUsers = {};
     state.chats = [];
     state.messages = {};
+    state.processingByChat = {};
+    state.openTraces = {};
     state.activeChatId = null;
     state.drawerOpen = false;
+    state.globalSearchResults = null;
   }
 
   function handleLogout() {
@@ -600,6 +709,17 @@
       renderContacts(container);
       return;
     }
+    // 搜索框有内容时显示清除按钮，没内容时显示“Ctrl K”提示
+    var kw = state.globalSearch.trim();
+    els.globalSearchClear.style.display = kw ? "flex" : "none";
+    els.searchKbdHint.style.display = kw ? "none" : "inline";
+    // 关键词有结果时侧栏换成三段搜索结果；结果还没回来（或关键词又
+    // 变了）时保持聊天列表，等应答到了再换
+    var results = state.globalSearchResults;
+    if (kw && results && results.keyword === kw) {
+      renderGlobalSearchResults(container, kw);
+      return;
+    }
     renderChatList(container);
   }
 
@@ -642,17 +762,7 @@
   }
 
   function renderChatList(container) {
-    var kw = state.globalSearch.trim();
-    els.globalSearchClear.style.display = kw ? "flex" : "none";
-    els.searchKbdHint.style.display = kw ? "none" : "inline";
-
     var chats = state.chats;
-    if (kw) {
-      var lower = kw.toLowerCase();
-      chats = chats.filter(function (c) {
-        return String(chatDisplayName(c)).toLowerCase().includes(lower);
-      });
-    }
     if (state.chatFilter === "unread") chats = chats.filter(function (c) { return displayUnread(c) > 0; });
     else if (state.chatFilter === "private") chats = chats.filter(function (c) { return c.is_private; });
     else if (state.chatFilter === "group") chats = chats.filter(function (c) { return !c.is_private; });
@@ -698,15 +808,229 @@
     });
   }
 
+  // --- 全局搜索 ---
+
+  // 输入停顿 300ms 才发 SEARCH，避免每个按键都打一次服务器；Enter 立即搜。
+  // 搜索由服务器执行：消息在所有聊天的可见记录里找，另外返回名称匹配的
+  // 非私聊群聊和用户（不含自己和 Agent）
+  var GLOBAL_SEARCH_DEBOUNCE_MS = 300;
+  var globalSearchTimer = null;
+
+  function clearGlobalSearch() {
+    state.globalSearch = "";
+    state.globalSearchResults = null;
+    els.globalSearchInput.value = "";
+    if (globalSearchTimer) {
+      window.clearTimeout(globalSearchTimer);
+      globalSearchTimer = null;
+    }
+  }
+
+  function requestGlobalSearch() {
+    var keyword = state.globalSearch.trim();
+    if (!keyword) {
+      state.globalSearchResults = null;
+      renderSidebar();
+      return;
+    }
+    apiRequest("SEARCH", { scope: "global", keyword: keyword }).then(function (
+      result
+    ) {
+      if (!result.ok) {
+        showToast(result.msg || "搜索失败。");
+        return;
+      }
+      // 快速输入时旧应答可能后到：只认当前关键词的结果
+      if (state.globalSearch.trim() !== keyword) return;
+      state.globalSearchResults = {
+        keyword: keyword,
+        groups: result.data.groups || [],
+        users: result.data.users || [],
+        messages: result.data.messages || [],
+      };
+      renderSidebar();
+    });
+  }
+
+  // 侧栏顶部的搜索结果：群聊、用户、消息记录三段，每段标题带数量
+  function renderGlobalSearchResults(container, kw) {
+    var results = state.globalSearchResults;
+    if (
+      !results.groups.length &&
+      !results.users.length &&
+      !results.messages.length
+    ) {
+      container.innerHTML =
+        '<div style="padding:28px 12px;text-align:center;font-size:12.5px;color:var(--text-secondary);">未找到与「' +
+        escapeHtml(kw) +
+        "」相关的内容</div>";
+      return;
+    }
+
+    if (results.groups.length) {
+      var groupSec = document.createElement("div");
+      groupSec.className = "list-section-label";
+      groupSec.innerHTML =
+        "<span>群聊</span><span>" + results.groups.length + "</span>";
+      container.appendChild(groupSec);
+
+      results.groups.forEach(function (g) {
+        var joined = !!g.is_member || !!getChat(g.group_id);
+        var row = document.createElement("div");
+        row.className = "search-result-card";
+        row.innerHTML =
+          '<div style="min-width:0;flex:1;">' +
+          '<div class="chat-item-name">' +
+          highlightText(g.name, kw) +
+          "</div>" +
+          '<div class="chat-item-preview">' +
+          g.member_count +
+          " 人</div>" +
+          "</div>" +
+          '<button type="button" class="btn-mini ' +
+          (joined ? "secondary" : "") +
+          '">' +
+          (joined ? "进入" : "加入") +
+          "</button>";
+        row.querySelector("button").addEventListener("click", function () {
+          if (joined) {
+            leaveGlobalSearchAndOpen(function () {
+              selectChat(g.group_id);
+            });
+            return;
+          }
+          joinGroupFromSearch(g);
+        });
+        container.appendChild(row);
+      });
+    }
+
+    if (results.users.length) {
+      var userSec = document.createElement("div");
+      userSec.className = "list-section-label";
+      userSec.innerHTML =
+        "<span>用户</span><span>" + results.users.length + "</span>";
+      container.appendChild(userSec);
+
+      results.users.forEach(function (u) {
+        var row = document.createElement("div");
+        row.className = "search-result-card";
+        row.innerHTML =
+          '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1;">' +
+          '<div class="avatar sm" style="background:#262C37;color:' +
+          getUserColor(u.username) +
+          ';">' +
+          escapeHtml(u.username.slice(0, 1)) +
+          '<span class="avatar-online-dot ' +
+          (u.online ? "" : "offline") +
+          '"></span></div>' +
+          '<div style="min-width:0;">' +
+          '<div class="chat-item-name">' +
+          highlightText(u.username, kw) +
+          "</div>" +
+          '<div class="chat-item-preview">' +
+          (u.online ? "在线" : "离线") +
+          "</div>" +
+          "</div></div>" +
+          '<button type="button" class="btn-mini secondary">私聊</button>';
+        row.querySelector("button").addEventListener("click", function () {
+          leaveGlobalSearchAndOpen(function () {
+            openPrivateChat(u.username);
+          });
+        });
+        container.appendChild(row);
+      });
+    }
+
+    if (results.messages.length) {
+      var msgSec = document.createElement("div");
+      msgSec.className = "list-section-label";
+      msgSec.innerHTML =
+        "<span>消息记录</span><span>" + results.messages.length + "</span>";
+      container.appendChild(msgSec);
+
+      results.messages.forEach(function (m) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "search-result-card";
+        btn.style.flexDirection = "column";
+        btn.style.alignItems = "stretch";
+        btn.innerHTML =
+          '<div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">' +
+          '<span style="font-weight:500;color:var(--text-primary);">' +
+          escapeHtml(m.chat_name || "") +
+          "</span>" +
+          '<span style="color:var(--text-muted);">' +
+          formatTime(m.ts) +
+          "</span></div>" +
+          '<div class="search-snippet">' +
+          escapeHtml(m.sender) +
+          "：" +
+          highlightText(m.text, kw) +
+          "</div>";
+        btn.addEventListener("click", function () {
+          leaveGlobalSearchAndOpen(function () {
+            selectChat(m.group_id, m.msg_id);
+          });
+        });
+        container.appendChild(btn);
+      });
+    }
+  }
+
+  // 点了一条结果：先收起搜索回到聊天列表，再打开目标聊天
+  function leaveGlobalSearchAndOpen(open) {
+    clearGlobalSearch();
+    renderSidebar();
+    open();
+  }
+
+  function joinGroupFromSearch(group) {
+    apiRequest("JOIN_GROUP", { group_id: group.group_id }).then(function (result) {
+      if (!result.ok) {
+        // 搜索结果可能过期：别人已经把你拉进去了，直接打开这个群
+        if (result.code === "ALREADY_MEMBER") {
+          openJoinedGroup(group);
+          return;
+        }
+        showToast(result.msg || "加入失败，请重试。");
+        return;
+      }
+      showToast("已加入「" + group.name + "」");
+      openJoinedGroup(group);
+    });
+  }
+
+  // 进群成功后打开聊天：系统提示和聊天列表由 MSG / GROUPS 推送更新，
+  // 这里先放一个本地条目让窗口立刻打开，推送到了再换成正式条目
+  function openJoinedGroup(group) {
+    if (!getChat(group.group_id)) {
+      state.chats.unshift({
+        group_id: group.group_id,
+        name: group.name,
+        is_private: false,
+        members: [],
+        unread: 0,
+        last_read_msg_id: 0,
+        last_preview: "",
+        last_ts: "",
+      });
+    }
+    leaveGlobalSearchAndOpen(function () {
+      selectChat(group.group_id);
+    });
+  }
+
   // --- 聊天窗口 ---
 
-  function renderChat(scrollToBottom) {
+  function renderChat(scrollToBottom, jumpMsgId) {
     var chat = getChat(state.activeChatId);
     if (!chat) {
       els.chatHeader.style.display = "none";
       els.activeChatAvatar.textContent = "";
       els.activeChatName.textContent = "";
       els.activeChatMeta.textContent = "";
+      els.inChatSearchBar.classList.add("hidden");
       els.messagesViewport.style.display = "none";
       els.composerDock.style.display = "none";
       els.emptyChatState.style.display = "flex";
@@ -717,6 +1041,20 @@
     els.messagesViewport.style.display = "block";
     els.composerDock.style.display = "block";
     els.emptyChatState.style.display = "none";
+
+    els.inChatSearchBar.classList.toggle("hidden", !state.inChatSearchOpen);
+    els.toggleInChatSearchBtn.classList.toggle("active", state.inChatSearchOpen);
+    // “第几条 / 共几条”；没有结果时显示“0 条结果”
+    if (state.inChatMatchIds.length) {
+      els.inChatMatchCount.textContent =
+        state.inChatMatchIndex + 1 + " / " + state.inChatMatchIds.length;
+    } else {
+      els.inChatMatchCount.textContent = "0 条结果";
+    }
+    // 搜索条打开且有关键词时，命中的关键词在消息流里高亮
+    var searchKeyword = state.inChatSearchOpen
+      ? state.inChatSearchKeyword.trim()
+      : "";
 
     var displayName = chatDisplayName(chat);
     els.activeChatAvatar.textContent = String(displayName || "?").slice(0, 1);
@@ -774,7 +1112,34 @@
         return;
       }
 
-      col.appendChild(buildMessageRow(m));
+      col.appendChild(buildMessageRow(m, searchKeyword));
+    });
+
+    // Agent 处理中：消息流末尾每个进行中的任务占一行
+    var procs = state.processingByChat[chat.group_id] || [];
+    procs.forEach(function (proc) {
+      var procEl = document.createElement("div");
+      procEl.className = "agent-processing";
+      var stepsHtml = "";
+      (proc.steps || []).forEach(function (s) {
+        stepsHtml +=
+          '<div style="font-family:var(--font-mono);font-size:11.5px;color:#70A5FD;margin-top:3px;">→ ' +
+          escapeHtml(s) +
+          "</div>";
+      });
+      procEl.innerHTML =
+        '<div class="avatar sm"><img src="' + AGENT_AVATAR + '" alt="Agent" /></div>' +
+        '<div style="flex:1;min-width:0;">' +
+        '<div style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-primary);">' +
+        '<span class="pulse-dot"></span>' +
+        "<span>Agent 正在处理 @" + escapeHtml(proc.sender) + " 的请求</span>" +
+        "</div>" +
+        '<div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">' +
+        escapeHtml(proc.stage || "") +
+        "</div>" +
+        stepsHtml +
+        "</div>";
+      col.appendChild(procEl);
     });
 
     // 悬停在自己发的消息上出现“撤回”，点了发 RECALL
@@ -785,12 +1150,174 @@
       });
     });
 
-    if (scrollToBottom) {
+    // 工具调用过程默认收起，点一下展开/收起；代码块的复制按钮
+    col.querySelectorAll(".trace-toggle").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var card = btn.closest(".trace-card");
+        var msgId = Number(card.dataset.traceMsg);
+        state.openTraces[msgId] = !state.openTraces[msgId];
+        renderChat(false);
+      });
+    });
+    col.querySelectorAll(".copy-code-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        copyToClipboard(btn.dataset.code || "");
+      });
+    });
+
+    if (jumpMsgId) {
+      // 定位命中的那条：滚动到可见位置并闪一下
+      var target = col.querySelector('[data-msg-id="' + jumpMsgId + '"]');
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("highlight-flash");
+        window.setTimeout(function () {
+          target.classList.remove("highlight-flash");
+        }, 1400);
+      }
+    } else if (scrollToBottom) {
       els.messagesViewport.scrollTop = els.messagesViewport.scrollHeight;
     }
   }
 
-  function buildMessageRow(m) {
+  // --- Agent 回复的 Markdown 排版与工具调用过程 ---
+
+  // Agent 回复按 Markdown 渲染：加粗、列表、行内代码、代码块（带复制按钮）。
+  // 所有内容先转义再排版，与参考稿的 renderAgentMarkdown 一致。
+  function renderAgentMarkdown(rawText, searchKw) {
+    var codeBlocks = [];
+    var text = rawText.replace(/```(\w*)\n([\s\S]*?)```/g, function (_, lang, code) {
+      var idx = codeBlocks.length;
+      codeBlocks.push({ lang: lang || "text", code: code.replace(/\n$/, "") });
+      return "@@CODEBLOCK_" + idx + "@@";
+    });
+
+    var lines = text.split("\n");
+    var html = "";
+    var inUl = false;
+    var inOl = false;
+
+    var closeLists = function () {
+      if (inUl) { html += "</ul>"; inUl = false; }
+      if (inOl) { html += "</ol>"; inOl = false; }
+    };
+
+    var formatInline = function (line) {
+      var s = highlightText(line, searchKw);
+      s = s.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      return s;
+    };
+
+    for (var i = 0; i < lines.length; i++) {
+      var trimmed = lines[i].trim();
+      var cbMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (cbMatch) {
+        closeLists();
+        var cb = codeBlocks[Number(cbMatch[1])];
+        html +=
+          '<div class="code-block-wrap">' +
+          '<div class="code-block-head">' +
+          '<button type="button" class="msg-action-link copy-code-btn" data-code="' +
+          escapeHtml(cb.code) +
+          '">复制</button>' +
+          "</div>" +
+          '<pre class="code-block-pre">' +
+          escapeHtml(cb.code) +
+          "</pre>" +
+          "</div>";
+        continue;
+      }
+      if (!trimmed) {
+        closeLists();
+        continue;
+      }
+      if (trimmed.indexOf("- ") === 0) {
+        if (inOl) { html += "</ol>"; inOl = false; }
+        if (!inUl) { html += "<ul>"; inUl = true; }
+        html += "<li>" + formatInline(trimmed.slice(2)) + "</li>";
+        continue;
+      }
+      var olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { html += "</ul>"; inUl = false; }
+        if (!inOl) { html += "<ol>"; inOl = true; }
+        html += "<li>" + formatInline(olMatch[1]) + "</li>";
+        continue;
+      }
+      closeLists();
+      html += "<p>" + formatInline(trimmed) + "</p>";
+    }
+    closeLists();
+    return '<div class="md-body">' + html + "</div>";
+  }
+
+  function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard
+        .writeText(text)
+        .then(function () { showToast("已复制"); })
+        .catch(function () { fallbackCopy(text); });
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast("已复制");
+    } catch (e) {
+      showToast("复制失败");
+    }
+    ta.remove();
+  }
+
+  // 回复下方的工具调用过程：默认收起，只显示一行摘要，点开看每一步
+  function buildTraceCard(m) {
+    var trace = m.trace || [];
+    var totalMs = 0;
+    trace.forEach(function (t) { totalMs += t.latency_ms || 0; });
+    var countMatch = trace.length && trace[0].summary
+      ? String(trace[0].summary).match(/\d+/)
+      : null;
+    var scannedCount = countMatch ? countMatch[0] : String(trace.length);
+
+    var stepsHtml = "";
+    trace.forEach(function (t, i) {
+      stepsHtml +=
+        '<div class="trace-step">' +
+        '<div class="trace-step-head">' +
+        '<span class="trace-tool-name">#' + (i + 1) + " " + escapeHtml(t.tool) + "</span>" +
+        '<div class="trace-step-metrics">' +
+        '<span class="scope-ok">' + (t.in_scope ? "✓ 可读范围内" : "越权拦截") + "</span>" +
+        "<span>" + (t.latency_ms || 0) + " ms</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="trace-json">args: ' + escapeHtml(JSON.stringify(t.args)) + "</div>" +
+        '<div class="trace-summary">' + escapeHtml(t.summary) + "</div>" +
+        "</div>";
+    });
+
+    var card = document.createElement("div");
+    card.className = "trace-card" + (state.openTraces[m.msg_id] ? " open" : "");
+    card.dataset.traceMsg = String(m.msg_id);
+    card.innerHTML =
+      '<button type="button" class="trace-toggle">' +
+      '<svg class="trace-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>' +
+      "<span>已检索 " + escapeHtml(scannedCount) + " 条历史消息 · " + totalMs + "ms</span>" +
+      "</button>" +
+      '<div class="trace-body">' + stepsHtml + "</div>";
+    return card;
+  }
+
+  function buildMessageRow(m, searchKeyword) {
     var isAgent = m.kind === "agent";
     var senderName = isAgent ? AGENT_NAME : m.sender;
     var senderOnline = state.users.indexOf(m.sender) !== -1;
@@ -828,12 +1355,29 @@
 
     var text = document.createElement("div");
     text.className = "msg-text";
-    text.textContent = m.text;
+    if (isAgent) {
+      // Agent 回复按 Markdown 排版（先转义再渲染）；上方标明回复给谁
+      text.innerHTML = renderAgentMarkdown(m.text, searchKeyword);
+    } else if (searchKeyword) {
+      // 聊天内搜索时命中处高亮；内容先转义再包 <mark>
+      text.innerHTML = highlightText(m.text, searchKeyword);
+    } else {
+      text.textContent = m.text;
+    }
 
     var wrap = document.createElement("div");
     wrap.className = "msg-content-wrap";
     wrap.appendChild(meta);
+    if (isAgent && m.reply_to) {
+      var replyRef = document.createElement("div");
+      replyRef.className = "reply-ref";
+      replyRef.textContent = "回复 @" + m.reply_to;
+      wrap.appendChild(replyRef);
+    }
     wrap.appendChild(text);
+    if (isAgent && Array.isArray(m.trace) && m.trace.length) {
+      wrap.appendChild(buildTraceCard(m));
+    }
     row.appendChild(avatar);
     row.appendChild(wrap);
 
@@ -855,8 +1399,8 @@
 
   // --- 聊天详情抽屉 ---
 
-  // Agent 出现在每个聊天的成员列表里，标“AI 虚拟成员”；私聊的抽屉没有
-  // 拉人和退群按钮（工单 05 给群聊抽屉接上这两个操作）。
+  // Agent 出现在每个聊天的成员列表里，标“AI 虚拟成员”。群聊的抽屉带
+  // “+ 拉人”和底部的“退群”；私聊固定两名成员，没有这两个按钮。
   function renderDrawer() {
     var chat = getChat(state.activeChatId);
     if (!chat || !state.drawerOpen) {
@@ -888,12 +1432,33 @@
 
     els.drawerBody.innerHTML =
       '<div class="drawer-section">' +
-      '<div class="drawer-section-title"><span>成员列表（' + humanNames.length + ' 人）</span></div>' +
+      '<div class="drawer-section-title"><span>成员列表（' + humanNames.length + ' 人）</span>' +
+      (chat.is_private
+        ? ""
+        : '<button type="button" class="btn-mini secondary" id="drawerAddMembersBtn">+ 拉人</button>') +
+      "</div>" +
       '<div style="display:flex;flex-direction:column;gap:2px;">' + rows + "</div>" +
       (chat.is_private
         ? '<div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">私聊固定为两名成员，不可拉人或退群。</div>'
         : "") +
-      "</div>";
+      "</div>" +
+      (chat.is_private
+        ? ""
+        : '<div class="drawer-section" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--border);">' +
+          '<button type="button" class="btn-danger" id="drawerLeaveGroupBtn">退群</button>' +
+          "</div>");
+
+    var addBtn = document.getElementById("drawerAddMembersBtn");
+    if (addBtn) addBtn.addEventListener("click", openAddMembersModal);
+
+    var leaveBtn = document.getElementById("drawerLeaveGroupBtn");
+    if (leaveBtn) {
+      leaveBtn.addEventListener("click", function () {
+        els.leaveGroupDesc.textContent =
+          "确认退出「" + chatDisplayName(chat) + "」吗？退群后将不再收到该群消息。";
+        els.leaveGroupModal.classList.add("open");
+      });
+    }
   }
 
   function handleRecallMessage(chat, msgId) {
@@ -915,6 +1480,98 @@
         showToast(result.msg || "撤回失败。");
       }
     });
+  }
+
+  // --- 聊天内搜索 ---
+
+  // 输入停顿 300ms 才发 SEARCH，避免每个按键都打一次服务器；Enter 立即搜
+  var IN_CHAT_SEARCH_DEBOUNCE_MS = 300;
+  var inChatSearchTimer = null;
+
+  function clearInChatSearch() {
+    state.inChatSearchOpen = false;
+    state.inChatSearchKeyword = "";
+    els.inChatSearchInput.value = "";
+    state.inChatMatchIds = [];
+    state.inChatMatchIndex = 0;
+    if (inChatSearchTimer) {
+      window.clearTimeout(inChatSearchTimer);
+      inChatSearchTimer = null;
+    }
+  }
+
+  function requestInChatSearch() {
+    var chat = getChat(state.activeChatId);
+    var keyword = state.inChatSearchKeyword.trim();
+    if (!chat || !state.inChatSearchOpen || !keyword) {
+      // 关键词清空：去掉高亮，计数归零
+      state.inChatMatchIds = [];
+      state.inChatMatchIndex = 0;
+      renderChat(false);
+      return;
+    }
+    // 搜索由服务器执行，覆盖还没加载的旧消息；结果按时间倒序
+    apiRequest("SEARCH", {
+      scope: "chat",
+      group_id: chat.group_id,
+      keyword: keyword,
+    }).then(function (result) {
+      if (!result.ok) {
+        showToast(result.msg || "搜索失败。");
+        return;
+      }
+      // 快速输入时旧应答可能后到：只认当前聊天、当前关键词的结果
+      var currentChat = getChat(state.activeChatId);
+      var currentKeyword = state.inChatSearchKeyword.trim();
+      if (
+        !currentChat ||
+        !state.inChatSearchOpen ||
+        !currentKeyword ||
+        currentKeyword !== keyword ||
+        currentChat.group_id !== chat.group_id
+      ) {
+        return;
+      }
+      state.inChatMatchIds = (result.data.messages || []).map(function (m) {
+        return m.msg_id;
+      });
+      state.inChatMatchIndex = 0;
+      if (state.inChatMatchIds.length) {
+        locateMatch(state.inChatMatchIds[0]);
+      } else {
+        renderChat(false);
+      }
+    });
+  }
+
+  function locateMatch(msgId) {
+    var chatId = state.activeChatId;
+    if (!getChat(chatId)) return;
+    var thread = threadFor(chatId);
+    if (!thread.loaded) return; // 首页记录还在拉，等加载完成后再定位
+    if (thread.ids[msgId]) {
+      renderChat(false, msgId);
+      return;
+    }
+    if (!thread.hasMore || thread.loading) return;
+    // 命中的消息还没加载：继续向上翻页，把它拉出来再定位
+    prependOlderMessages(chatId, function () {
+      if (thread.ids[msgId]) {
+        renderChat(false, msgId);
+      } else if (thread.hasMore) {
+        locateMatch(msgId);
+      } else {
+        renderChat(false);
+      }
+    });
+  }
+
+  function stepInChatMatch(step) {
+    if (!state.inChatMatchIds.length) return;
+    var total = state.inChatMatchIds.length;
+    state.inChatMatchIndex =
+      (state.inChatMatchIndex + step + total) % total;
+    locateMatch(state.inChatMatchIds[state.inChatMatchIndex]);
   }
 
   function renderAll(scrollToBottom) {
@@ -976,6 +1633,22 @@
 
   // --- 新建群聊弹窗 ---
 
+  // 弹窗里一行用户勾选项：复选框 + 用户名 + 在线/离线。
+  // 新建群聊和拉人两个弹窗共用。
+  function buildUserCheckItem(u) {
+    var label = document.createElement("label");
+    label.className = "check-item";
+    label.innerHTML =
+      '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
+      '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
+      '<span style="font-size:11.5px;color:' +
+      (u.online ? "var(--status-online)" : "var(--text-muted)") +
+      ';">' +
+      (u.online ? "在线" : "离线") +
+      "</span>";
+    return label;
+  }
+
   function openCreateGroupModal() {
     els.newGroupName.value = "";
     els.createGroupError.classList.remove("show");
@@ -998,16 +1671,7 @@
       });
       els.createGroupMemberList.innerHTML = "";
       others.forEach(function (u) {
-        var label = document.createElement("label");
-        label.className = "check-item";
-        label.innerHTML =
-          '<input type="checkbox" value="' + escapeHtml(u.username) + '" />' +
-          '<span style="flex:1;font-size:13px;">' + escapeHtml(u.username) + "</span>" +
-          '<span style="font-size:11.5px;color:' +
-          (u.online ? "var(--status-online)" : "var(--text-muted)") +
-          ';">' +
-          (u.online ? "在线" : "离线") +
-          "</span>";
+        var label = buildUserCheckItem(u);
         label.querySelector("input").addEventListener("change", updateSelectedCount);
         els.createGroupMemberList.appendChild(label);
       });
@@ -1070,6 +1734,106 @@
     });
   }
 
+  // --- 拉人与退群 ---
+
+  function showAddMembersError(msg) {
+    els.addMembersError.textContent = msg;
+    els.addMembersError.classList.add("show");
+  }
+
+  function openAddMembersModal() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+    els.addMembersError.classList.remove("show");
+    els.addMembersList.innerHTML = "";
+    els.addMembersModal.classList.add("open");
+
+    apiRequest("LIST_USERS").then(function (result) {
+      if (!result.ok) {
+        showAddMembersError(result.msg || "拉取用户列表失败。");
+        return;
+      }
+      var users = result.data.users || [];
+      users.forEach(function (u) {
+        state.allUsers[u.username] = u.online;
+      });
+      // 只列不在群里的用户；聊天列表的 members 本来就不含自己
+      var candidates = users.filter(function (u) {
+        return (
+          u.username !== state.currentUser &&
+          (chat.members || []).indexOf(u.username) === -1
+        );
+      });
+      els.addMembersList.innerHTML = "";
+      if (!candidates.length) {
+        els.addMembersList.innerHTML =
+          '<div style="padding:14px;text-align:center;font-size:12.5px;color:var(--text-secondary);">所有用户均已在群内</div>';
+        return;
+      }
+      candidates.forEach(function (u) {
+        els.addMembersList.appendChild(buildUserCheckItem(u));
+      });
+    });
+  }
+
+  function confirmAddMembers() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+    var selected = Array.from(
+      els.addMembersList.querySelectorAll("input:checked")
+    ).map(function (input) {
+      return input.value;
+    });
+    els.addMembersError.classList.remove("show");
+    if (!selected.length) {
+      showAddMembersError("请至少选择一名用户。");
+      return;
+    }
+
+    els.confirmAddMembersBtn.disabled = true;
+    apiRequest("ADD_MEMBERS", { group_id: chat.group_id, members: selected }).then(
+      function (result) {
+        els.confirmAddMembersBtn.disabled = false;
+        if (!result.ok) {
+          showAddMembersError(result.msg || "拉人失败，请重试。");
+          return;
+        }
+        els.addMembersModal.classList.remove("open");
+        showToast("已拉入 " + selected.join("、"));
+        // 系统提示和聊天列表的更新由 MSG / GROUPS 推送完成
+        renderAll();
+      }
+    );
+  }
+
+  function confirmLeaveGroup() {
+    var chat = getChat(state.activeChatId);
+    if (!chat || chat.is_private) return;
+
+    els.confirmLeaveGroupBtn.disabled = true;
+    apiRequest("LEAVE_GROUP", { group_id: chat.group_id }).then(function (result) {
+      els.confirmLeaveGroupBtn.disabled = false;
+      if (!result.ok) {
+        showToast(result.msg || "退群失败，请重试。");
+        return;
+      }
+      els.leaveGroupModal.classList.remove("open");
+      state.drawerOpen = false;
+      // 退群等于离开当前聊天，搜索条收起、关键词和高亮一并清掉
+      clearInChatSearch();
+      // 退群后不再收到这个群的消息，本地缓存和聊天列表条目一并作废；
+      // 服务器随后推送的 GROUPS 里也不会再有它
+      delete state.messages[chat.group_id];
+      var index = state.chats.indexOf(chat);
+      if (index !== -1) state.chats.splice(index, 1);
+      if (state.activeChatId === chat.group_id) {
+        state.activeChatId = state.chats.length ? state.chats[0].group_id : null;
+      }
+      showToast("已退出「" + chatDisplayName(chat) + "」");
+      renderAll(true);
+    });
+  }
+
   // --- 事件绑定 ---
 
   els.navChatsBtn.addEventListener("click", function () {
@@ -1094,12 +1858,38 @@
 
   els.globalSearchInput.addEventListener("input", function (e) {
     state.globalSearch = e.target.value;
-    renderSidebar();
+    if (globalSearchTimer) {
+      window.clearTimeout(globalSearchTimer);
+      globalSearchTimer = null;
+    }
+    if (!state.globalSearch.trim()) {
+      // 关键词清空：侧栏回到聊天列表
+      state.globalSearchResults = null;
+      renderSidebar();
+      return;
+    }
+    globalSearchTimer = window.setTimeout(function () {
+      globalSearchTimer = null;
+      requestGlobalSearch();
+    }, GLOBAL_SEARCH_DEBOUNCE_MS);
+  });
+
+  els.globalSearchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (globalSearchTimer) {
+        window.clearTimeout(globalSearchTimer);
+        globalSearchTimer = null;
+      }
+      requestGlobalSearch();
+    } else if (e.key === "Escape") {
+      clearGlobalSearch();
+      renderSidebar();
+    }
   });
 
   els.globalSearchClear.addEventListener("click", function () {
-    state.globalSearch = "";
-    els.globalSearchInput.value = "";
+    clearGlobalSearch();
     renderSidebar();
   });
 
@@ -1148,6 +1938,16 @@
   });
   els.confirmCreateGroupBtn.addEventListener("click", confirmCreateGroup);
 
+  els.cancelAddMembersBtn.addEventListener("click", function () {
+    els.addMembersModal.classList.remove("open");
+  });
+  els.confirmAddMembersBtn.addEventListener("click", confirmAddMembers);
+
+  els.cancelLeaveGroupBtn.addEventListener("click", function () {
+    els.leaveGroupModal.classList.remove("open");
+  });
+  els.confirmLeaveGroupBtn.addEventListener("click", confirmLeaveGroup);
+
   els.toggleDrawerBtn.addEventListener("click", function () {
     state.drawerOpen = !state.drawerOpen;
     renderDrawer();
@@ -1184,6 +1984,64 @@
   });
 
   els.sendBtn.addEventListener("click", handleSendMessage);
+
+  // --- 聊天内搜索的事件 ---
+
+  els.toggleInChatSearchBtn.addEventListener("click", function () {
+    if (state.inChatSearchOpen) {
+      clearInChatSearch();
+      renderChat(false);
+      return;
+    }
+    state.inChatSearchOpen = true;
+    renderChat(false);
+    els.inChatSearchInput.focus();
+  });
+
+  els.closeInChatSearchBtn.addEventListener("click", function () {
+    clearInChatSearch();
+    renderChat(false);
+  });
+
+  els.inChatSearchInput.addEventListener("input", function (e) {
+    state.inChatSearchKeyword = e.target.value;
+    state.inChatMatchIndex = 0;
+    if (inChatSearchTimer) {
+      window.clearTimeout(inChatSearchTimer);
+      inChatSearchTimer = null;
+    }
+    if (!state.inChatSearchKeyword.trim()) {
+      state.inChatMatchIds = [];
+      renderChat(false);
+      return;
+    }
+    inChatSearchTimer = window.setTimeout(function () {
+      inChatSearchTimer = null;
+      requestInChatSearch();
+    }, IN_CHAT_SEARCH_DEBOUNCE_MS);
+  });
+
+  els.inChatSearchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (inChatSearchTimer) {
+        window.clearTimeout(inChatSearchTimer);
+        inChatSearchTimer = null;
+      }
+      requestInChatSearch();
+    } else if (e.key === "Escape") {
+      clearInChatSearch();
+      renderChat(false);
+    }
+  });
+
+  els.inChatPrevBtn.addEventListener("click", function () {
+    stepInChatMatch(-1);
+  });
+
+  els.inChatNextBtn.addEventListener("click", function () {
+    stepInChatMatch(1);
+  });
 
   els.messagesViewport.addEventListener("scroll", loadOlderMessages);
 

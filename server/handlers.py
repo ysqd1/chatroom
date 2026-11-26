@@ -17,12 +17,21 @@ if TYPE_CHECKING:
 MAX_USERNAME_LEN = 20
 MAX_GROUP_NAME_LEN = 30
 MAX_MESSAGE_LEN = 2000
+MAX_KEYWORD_LEN = 50
 DEFAULT_HISTORY_LIMIT = 50
 MAX_HISTORY_LIMIT = 100
 MAX_HISTORY_BATCH_BYTES = 512 * 1024
+DEFAULT_SEARCH_LIMIT = 50
+MAX_SEARCH_LIMIT = 100
 
 KICK_REASON = "账号在别处登录，当前连接已断开。请重新登录。"
 AGENT_NAME = "Agent"
+
+# SQLite 整数的取值范围。请求里的编号字段超出这个范围时，绑定参数会抛
+# OverflowError（不属于 sqlite3.Error），读线程会带着未处理异常死掉，
+# 所以在入口处先把超范围的值拒成 INVALID_INPUT。
+SQLITE_INT_MIN = -(2**63)
+SQLITE_INT_MAX = 2**63 - 1
 
 
 def message_frame(group_id: int, msg: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +237,113 @@ def _handle_open_private(
     )
 
 
+def _handle_add_members(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """拉人：把勾选的用户加进群，发系统提示并推 GROUPS。
+
+    拒绝时（非成员、群或用户不存在、私聊、所选用户都已在群里）什么
+    都不变。成功后系统提示“某某 邀请 甲、乙 加入了群聊”发给包括新
+    成员在内的全部在线成员，被拉进来的人随 GROUPS 立刻看到这个群。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    requester = conn.username
+    assert requester is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    members = msg.get("members")
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    if (
+        not isinstance(members, list)
+        or not members
+        or not all(isinstance(member, str) for member in members)
+    ):
+        conn.send_error("INVALID_INPUT", "请至少选择一名用户。", ref)
+        return
+    try:
+        added = server.store.add_members(group_id, requester, members)
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{requester} 邀请 {'、'.join(added)} 加入了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id})
+    everyone = server.store.member_names(group_id)
+    server.deliver_to_users(everyone, message_frame(group_id, notice))
+    server.push_chats(everyone)
+
+
+def _handle_join_group(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """进群：请求者把自己加进一个非私聊群，发系统提示并推 GROUPS。
+
+    系统提示“某某 加入了群聊”发给包括新成员在内的全部在线成员；
+    新成员从进群那一刻起才能看到消息，进群前的记录对他不可见。
+    拒绝时（群不存在或已无成员、私聊、已是成员）什么都没变。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    try:
+        name = server.store.join_group(group_id, username)
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{username} 加入了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id, "name": name})
+    everyone = server.store.member_names(group_id)
+    server.deliver_to_users(everyone, message_frame(group_id, notice))
+    server.push_chats(everyone)
+
+
+def _handle_leave_group(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    """退群：删掉发起人的成员行，发系统提示给留下的人。
+
+    退群的人不再收到这个群的消息，系统提示也只发给留下的在线成员；
+    他的聊天列表靠紧随其后的 GROUPS 推送把群去掉。
+    """
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    group_id = _int_or_none(msg.get("group_id"))
+    if group_id is None:
+        conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+        return
+    try:
+        server.store.leave_group(group_id, username)
+        name = server.store.group_info(group_id)
+        assert name is not None  # 群行不会被删除，退群后仍在
+        notice = server.store.post_message(
+            group_id, "", "notice", f"{username} 退出了群聊"
+        )
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    conn.send_frame(
+        {"type": "ACK", "ref": ref, "group_id": group_id, "name": name["name"]}
+    )
+    remaining = server.store.member_names(group_id)
+    server.deliver_to_users(remaining, message_frame(group_id, notice))
+    server.push_chats([*remaining, username])
+
+
 def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) -> None:
     ref = msg.get("ref")
     if not _require_login(conn, ref):
@@ -236,7 +352,11 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     assert sender is not None
     group_id = msg.get("group_id")
     text = msg.get("text")
-    if not isinstance(group_id, int) or isinstance(group_id, bool):
+    if (
+        not isinstance(group_id, int)
+        or isinstance(group_id, bool)
+        or not SQLITE_INT_MIN <= group_id <= SQLITE_INT_MAX
+    ):
         conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
         return
     if not isinstance(text, str) or not 1 <= len(text) <= MAX_MESSAGE_LEN:
@@ -254,6 +374,8 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     members = server.store.member_names(group_id)
     server.deliver_to_users(members, message_frame(group_id, saved))
     server.push_chats(members)
+    # @Agent 开头的消息照常投递和保存，另外发起一个 Agent 任务
+    server.agent.submit_if_trigger(group_id, sender, text)
 
 
 def _handle_recall(
@@ -292,8 +414,13 @@ def _handle_recall(
 
 
 def _int_or_none(value: Any) -> int | None:
-    """把请求里的编号字段转成 int；缺失、布尔或类型不对时返回 None。"""
-    if isinstance(value, int) and not isinstance(value, bool):
+    """把请求里的编号字段转成 int；缺失、布尔、类型不对或超出 SQLite
+    整数范围时返回 None（超范围的值直通绑定参数会抛 OverflowError）。"""
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and SQLITE_INT_MIN <= value <= SQLITE_INT_MAX
+    ):
         return value
     return None
 
@@ -373,6 +500,60 @@ def _handle_get_history(
     conn.send_frame({"type": "ACK", "ref": ref, "messages": batch})
 
 
+def _handle_search(
+    server: "ChatServer", conn: "Connection", msg: dict[str, Any]
+) -> None:
+    ref = msg.get("ref")
+    if not _require_login(conn, ref):
+        return
+    username = conn.username
+    assert username is not None
+    scope = msg.get("scope")
+    if scope not in ("chat", "global"):
+        conn.send_error("INVALID_INPUT", "搜索范围不正确。", ref)
+        return
+    keyword = msg.get("keyword")
+    if not isinstance(keyword, str) or not keyword:
+        conn.send_error("INVALID_INPUT", "请输入搜索关键词。", ref)
+        return
+    if len(keyword) > MAX_KEYWORD_LEN:
+        conn.send_error("INVALID_INPUT", "搜索关键词最长 50 个字符。", ref)
+        return
+    limit = _int_or_none(msg.get("limit"))
+    if limit is None or limit <= 0:
+        limit = DEFAULT_SEARCH_LIMIT
+    limit = min(limit, MAX_SEARCH_LIMIT)
+    try:
+        if scope == "chat":
+            group_id = _int_or_none(msg.get("group_id"))
+            if group_id is None:
+                conn.send_error("INVALID_INPUT", "群聊编号不正确。", ref)
+                return
+            messages = server.store.search_messages(group_id, username, keyword, limit)
+            # groups/users 属于全局搜索的应答字段，聊天内搜索恒为空
+            conn.send_frame(
+                {
+                    "type": "SEARCH_RESULT",
+                    "ref": ref,
+                    "messages": messages,
+                    "groups": [],
+                    "users": [],
+                }
+            )
+            return
+        result = server.store.search_global(username, keyword, limit)
+    except StoreError as exc:
+        conn.send_error(exc.code, exc.msg, ref)
+        return
+    # 在线状态服务器说了算：用户段每人带一个 online 标记
+    online = set(server.online_names())
+    result["users"] = [
+        {"username": user["username"], "online": user["username"] in online}
+        for user in result["users"]
+    ]
+    conn.send_frame({"type": "SEARCH_RESULT", "ref": ref, **result})
+
+
 _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None]] = {
     "REGISTER": _handle_register,
     "LOGIN": _handle_login,
@@ -382,7 +563,11 @@ _HANDLERS: dict[str, Callable[["ChatServer", "Connection", dict[str, Any]], None
     "CREATE_GROUP": _handle_create_group,
     "OPEN_PRIVATE": _handle_open_private,
     "MARK_READ": _handle_mark_read,
+    "JOIN_GROUP": _handle_join_group,
+    "ADD_MEMBERS": _handle_add_members,
+    "LEAVE_GROUP": _handle_leave_group,
     "SEND": _handle_send,
     "RECALL": _handle_recall,
+    "SEARCH": _handle_search,
     "GET_HISTORY": _handle_get_history,
 }
