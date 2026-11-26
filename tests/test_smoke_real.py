@@ -53,14 +53,18 @@ class RealModelSmoke(ServerFixture):
         register_and_login(alice, "甲")
         bob = self.make_client()
         register_and_login(bob, "乙")
-        settle(alice, bob)
-        ack = create_group(alice, "冒烟测试群", ["乙"])
+        carol = self.make_client()
+        register_and_login(carol, "丙")
+        settle(alice, bob, carol)
+        # 建群至少要拉两名其他用户（spec：CREATE_GROUP 要求成员至少三人）
+        ack = create_group(alice, "冒烟测试群", ["乙", "丙"])
         notice = alice.recv_until(lambda f: f["type"] == "MSG")
         assert notice["kind"] == "notice"
         bob.recv_until(lambda f: f["type"] == "MSG")
+        carol.recv_until(lambda f: f["type"] == "MSG")
         send_text(alice, ack["group_id"], "我们把 TCP 聊天室的服务器搭好了", ref=91)
         send_text(bob, ack["group_id"], "网页也接上了，还差最后验收", ref=92)
-        quiet(alice, bob)
+        quiet(alice, bob, carol)
 
         send_text(alice, ack["group_id"], "@Agent 请总结一下最近的聊天", ref=93)
         # 真实模型一次完整任务大约 5 秒（关思考后），超时放宽到 90 秒
