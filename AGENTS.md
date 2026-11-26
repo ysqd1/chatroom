@@ -15,6 +15,7 @@ mypy 配置在 `pyproject.toml`（打开了 `check_untyped_defs`）；Ruff 用�
 ## 启动
 
 ```bash
+python start.py                 # 一键启动：一台服务器 + 三个客户端，界面在系统默认浏览器里各开一个标签页（双击 start.bat 同效）
 python -m server                 # 服务器：读工作目录 config.json、.env 和进程环境（后者覆盖前者），默认监听 127.0.0.1:9000
 python -m server --config 路径    # 指定配置文件
 python -m client                 # 客户端：本地网桥 + Edge 应用模式开窗
@@ -25,6 +26,7 @@ python -m client --no-browser    # 不打开窗口（测试/排障用）
 
 ## 代码导览
 
+- `start.py` / `start.bat`：一键启动脚本，不是产品代码。读每个客户端打印的「界面地址」，用 `webbrowser.open` 交给系统默认浏览器；等服务器自己的「已启动」输出，不去连接它（免得它的日志里多一行断线）。
 - `protocol.py`：协议编解码，服务端和客户端共用。帧 = 4 字节大端长度前缀 + UTF-8 JSON，上限 1 MiB；`FrameDecoder.feed()` 处理粘连与拆分。
 - `server/`：服务器。
   - `config.py`：配置项与缺省值（监听地址、端口、心跳间隔、断线判定、撤回时限、模型接入四项：base_url、api_key、model、单次请求超时 model_timeout）。工单 13 加了 `.env` 支持：`read_env_file` 解析一个 .env 文件，`find_env_file` 找它（工作目录优先，其次 `--config` 指定的配置文件旁边），`apply_env` 用变量覆盖配置（变量名是配置项名的大写），`load_settings` 是启动入口用的组合（`.env` 之后再合并进程环境）。只传路径的 `load_config` 不读环境变量，所以现有测试不受本机 `.env` 影响；`tests/test_config.py` 覆盖解析、查找位置和覆盖顺序。

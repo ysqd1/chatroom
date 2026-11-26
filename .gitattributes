@@ -1,0 +1,2 @@
+# Windows 的批处理文件要用 CRLF 换行，不然 cmd 解析会出问题
+*.bat text eol=crlf
