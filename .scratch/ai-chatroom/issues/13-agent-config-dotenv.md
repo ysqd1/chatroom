@@ -4,7 +4,7 @@
 
 **Blocked by:** 12 验收测试与联调
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [x] 服务器和客户端启动时读 `.env`：工作目录下有就用它，没有就用 `--config` 指定的配置文件旁边的那一份；都没有时行为和原来一样。
 - [x] 变量名是配置项名的大写（BASE_URL、API_KEY、MODEL、PORT 等）；和配置项对不上的变量忽略，值为空的不起作用；db_path 不能用变量改。

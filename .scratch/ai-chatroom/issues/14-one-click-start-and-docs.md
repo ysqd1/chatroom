@@ -4,7 +4,7 @@
 
 **Blocked by:** 13 Agent 的接入信息走 .env
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [x] `python start.py` 起一台服务器和三个客户端，每个客户端的界面在系统默认浏览器里开一个标签页，停在登录页；可以指定客户端个数。
 - [x] 端口上已经有服务器在运行时只起客户端，并且说明那台服务器不会被这个窗口结束。
