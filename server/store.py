@@ -811,15 +811,16 @@ class Store:
 
         可见记录的下界是成员行的 join_after_msg_id（加入时群里已有的最大
         消息编号），所以计数是既大于已读位置、也大于加入位置的消息。
-        不是成员或还没有消息时是 0。
+        不是成员时子查询为 NULL，msg_id > NULL 不成立，计数是 0；还没有
+        消息时本来就数出 0。
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE group_id = ? AND msg_id >"
-                " COALESCE((SELECT MAX(members.last_read_msg_id,"
+                " (SELECT MAX(members.last_read_msg_id,"
                 "  members.join_after_msg_id) FROM members"
                 "  JOIN users ON users.user_id = members.user_id"
-                "  WHERE members.group_id = ? AND users.username = ?), 0)",
+                "  WHERE members.group_id = ? AND users.username = ?)",
                 (group_id, group_id, username),
             ).fetchone()
         return int(row[0])

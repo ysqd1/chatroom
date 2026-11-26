@@ -41,6 +41,17 @@ def message_frame(group_id: int, msg: dict[str, Any]) -> dict[str, Any]:
     return frame
 
 
+def deliver_message(server: "ChatServer", group_id: int, saved: dict[str, Any]) -> None:
+    """把刚存库的一条消息投递给全部在线成员，聊天列表随之更新。
+
+    建群、进群、拉人、发消息、Agent 回复都用这一个入口；投递名单不是
+    全体成员的变体（例如退群只发给留下的人）单独写，不在这里。
+    """
+    members = server.store.member_names(group_id)
+    server.deliver_to_users(members, message_frame(group_id, saved))
+    server.push_chats(members)
+
+
 def dispatch_message(
     server: "ChatServer", conn: "Connection", msg: dict[str, Any]
 ) -> None:
@@ -192,10 +203,8 @@ def _handle_create_group(
         conn.send_error(exc.code, exc.msg, ref)
         return
     conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id, "name": name})
-    members = [creator, *others]
-    server.deliver_to_users(members, message_frame(group_id, notice))
-    # 群一建出来就在所有成员的聊天列表里
-    server.push_chats(members)
+    # 群一建出来消息就投给全部成员，聊天列表里也随之出现
+    deliver_message(server, group_id, notice)
 
 
 def _handle_open_private(
@@ -272,9 +281,7 @@ def _handle_add_members(
         conn.send_error(exc.code, exc.msg, ref)
         return
     conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id})
-    everyone = server.store.member_names(group_id)
-    server.deliver_to_users(everyone, message_frame(group_id, notice))
-    server.push_chats(everyone)
+    deliver_message(server, group_id, notice)
 
 
 def _handle_join_group(
@@ -304,9 +311,7 @@ def _handle_join_group(
         conn.send_error(exc.code, exc.msg, ref)
         return
     conn.send_frame({"type": "ACK", "ref": ref, "group_id": group_id, "name": name})
-    everyone = server.store.member_names(group_id)
-    server.deliver_to_users(everyone, message_frame(group_id, notice))
-    server.push_chats(everyone)
+    deliver_message(server, group_id, notice)
 
 
 def _handle_leave_group(
@@ -371,9 +376,7 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     conn.send_frame(
         {"type": "ACK", "ref": ref, "msg_id": saved["msg_id"], "ts": saved["ts"]}
     )
-    members = server.store.member_names(group_id)
-    server.deliver_to_users(members, message_frame(group_id, saved))
-    server.push_chats(members)
+    deliver_message(server, group_id, saved)
     # @Agent 开头的消息照常投递和保存，另外发起一个 Agent 任务
     server.agent.submit_if_trigger(group_id, sender, text)
 

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from server.handlers import message_frame
+from server.handlers import deliver_message
 from server.log import log
 from server.model import ModelError, ToolCallRequest, call_model
 from server.store import AGENT_NAME, StoreError, _ascii_lower
@@ -167,12 +167,6 @@ def post_agent_notice(
     saved = server.store.post_message(task.group_id, "", "notice", text)
     deliver_message(server, task.group_id, saved)
     return saved
-
-
-def deliver_message(server: "ChatServer", group_id: int, saved: dict[str, Any]) -> None:
-    members = server.store.member_names(group_id)
-    server.deliver_to_users(members, message_frame(group_id, saved))
-    server.push_chats(members)
 
 
 def _int_arg(args: dict[str, Any], name: str, default: int, maximum: int) -> int:
