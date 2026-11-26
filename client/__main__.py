@@ -14,7 +14,7 @@ from pathlib import Path
 
 from client.bridge import Bridge
 from client.core import ChatClient
-from server.config import load_config
+from server.config import load_settings
 
 
 def find_app_browser() -> list[str] | None:
@@ -57,7 +57,7 @@ def main() -> int:
     )
     parser.add_argument("--no-browser", action="store_true", help="不打开浏览器窗口")
     args = parser.parse_args()
-    config = load_config(args.config)
+    config = load_settings(args.config)
     core = ChatClient(
         config.host, config.port, heartbeat_interval=config.heartbeat_interval
     )

@@ -1,31 +1,30 @@
 """可选的真实模型冒烟测试：配置了真实的 base_url 和 key 时才运行。
 
-仓库根目录有含真实 key 的 config.json 时，它用真实的智谱模型完成一次
-「@Agent 总结」，断言收到带工具调用记录的 Agent 回复；没有 key 时自动
-跳过（统一检查命令在没有 config.json 的工作目录里跑它就是这个结果）。
+仓库根目录的 config.json 或 .env 里有真实的 base_url 和 key 时，它用真实的
+智谱模型完成一次「@Agent 总结」，断言收到带工具调用记录的 Agent 回复；没有
+key 时自动跳过（统一检查命令在既没有 config.json 也没有 .env 的工作目录里
+跑它就是这个结果）。
 """
 
 import unittest
 from pathlib import Path
 from typing import Any
 
-from server.config import load_config
+from server.config import CONFIG_FILE, ENV_FILE, load_settings
 from tests.harness import ServerFixture
 from tests.test_agent import collect_flow, send_text
 from tests.test_auth import register_and_login
 from tests.test_group_chat import create_group, quiet, settle
 
-CONFIG_FILE = "config.json"
 PLACEHOLDER_KEY = "在这里填你的智谱 API key"
 
 
 def _real_config() -> Any:
-    """根目录的 config.json 里有真实的 base_url 和 key 时返回它。"""
-    candidate = Path(CONFIG_FILE)
-    if not candidate.is_file():
+    """根目录的 config.json 或 .env 里有真实的 base_url 和 key 时返回它。"""
+    if not any(Path(name).is_file() for name in (CONFIG_FILE, ENV_FILE)):
         return None
     try:
-        config = load_config(str(candidate))
+        config = load_settings()
     except (OSError, ValueError):
         return None
     if not config.base_url or not config.api_key or not config.model:

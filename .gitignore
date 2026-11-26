@@ -1,5 +1,6 @@
 # 含有 api_key，不纳入版本管理
 config.json
+.env
 
 # Python 运行时产物和检查工具的缓存
 __pycache__/
