@@ -1751,6 +1751,129 @@
       padding: 10px 0;
     }
 
+    /* 消息气泡：用户消息装进独立气泡，自己的靠右、别人的靠左；
+       Agent 的消息、系统提示和撤回提示不装气泡，保持原样 */
+    .msg-row.self {
+      flex-direction: row-reverse;
+    }
+
+    .msg-row.self .msg-meta {
+      align-self: flex-end;
+    }
+
+    .msg-bubble {
+      position: relative;
+      align-self: flex-start;
+      max-width: 70%;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+    }
+
+    .msg-row.self .msg-bubble {
+      align-self: flex-end;
+      /* 主题色的低透明度底色（--accent 是 #8995D8），沿用现有配色的写法 */
+      background: rgba(137, 149, 216, 0.2);
+      border-color: rgba(137, 149, 216, 0.3);
+    }
+
+    /* 引用块：气泡里正文上方，点一下定位到被回复的消息（已撤回的不可点） */
+    .msg-quote {
+      margin-bottom: 6px;
+      padding: 4px 8px;
+      border-left: 2px solid var(--border-strong);
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.05);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .msg-quote:hover {
+      background: rgba(255, 255, 255, 0.09);
+    }
+    .msg-quote.revoked {
+      cursor: default;
+    }
+    .msg-quote.revoked:hover {
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .msg-quote-sender {
+      font-size: 11.5px;
+      font-weight: 600;
+      margin-bottom: 1px;
+    }
+    .msg-quote-text {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    /* 悬停操作条：绝对定位在气泡外侧（别人的在右上方，自己的在左上方），
+       不占布局，消息不跳动 */
+    .msg-row.other .msg-actions {
+      top: 0;
+      right: auto;
+      left: calc(100% + 8px);
+    }
+    .msg-row.self .msg-actions {
+      top: 0;
+      left: auto;
+      right: calc(100% + 8px);
+    }
+
+    /* 输入区上方的回复预览条 */
+    .reply-preview {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      padding: 7px 11px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .reply-preview-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .reply-preview-sender {
+      flex-shrink: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .reply-preview-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .reply-preview-cancel {
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      line-height: 18px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      border-radius: 4px;
+    }
+    .reply-preview-cancel:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+
     .composer-dock {
       padding: 12px max(24px, calc((100% - 980px) / 2)) 17px;
       background: #111316;
@@ -1880,4 +2003,7 @@
       .msg-row { padding: 8px 0; }
       .composer-dock { padding: 8px 12px 12px; }
       .msg-row.agent { background: transparent; }
+      /* 窄屏时气泡外侧放不下操作条：收到气泡内侧的角上，避免横向滚动 */
+      .msg-row.other .msg-actions { top: 4px; right: 4px; left: auto; }
+      .msg-row.self .msg-actions { top: 4px; left: 4px; right: auto; }
     }

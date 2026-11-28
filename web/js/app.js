@@ -28,6 +28,11 @@
 // “99+”）、导航栏的未读总数、“未读”筛选；打开聊天时把已读位置之后的
 // 全部未读分批取回、全部显示后才发 MARK_READ；停留在聊天里时每条新消息
 // 显示出来就立即标记已读，正打开的聊天不显示未读数的短暂跳动。
+// 工单（15）接上：消息气泡、悬停操作条和引用回复。用户消息装进左右分的
+// 气泡（自己的靠右、别人的靠左，Agent 和系统提示保持原样），悬停出现
+// “复制 / 回复 / 撤回”；点“回复”在输入区上方显示预览条，发送时 SEND 带
+// quote_msg_id；带引用的消息在气泡里显示引用块，点了定位到被回复的消息，
+// 那条消息被撤回后引用块变成“该消息已撤回”。
 // 后面的票在这份脚本上继续接：验收流程测试与整体联调。
 (function () {
   "use strict";
@@ -57,6 +62,7 @@
     "toggleInChatSearchBtn", "inChatSearchBar", "inChatSearchInput", "inChatMatchCount",
     "inChatPrevBtn", "inChatNextBtn", "closeInChatSearchBtn",
     "messageInput", "sendBtn", "charCounter", "insertAtAgentBtn",
+    "replyPreview", "replyPreviewSender", "replyPreviewText", "cancelReplyBtn",
     "toggleDrawerBtn", "infoDrawer", "drawerBackdrop", "drawerTitle", "drawerBody",
     "closeDrawerBtn",
     "profilePopover", "popoverUsername", "popoverConnState", "logoutBtn",
@@ -95,6 +101,9 @@
     // Agent：正在处理的任务按聊天分组，工具调用过程的展开状态按消息编号记
     processingByChat: {},
     openTraces: {},
+    // 回复状态：{ chatId, msgId, sender, text }，点“回复”时记下，
+    // 取消、发送成功、切换聊天、退出登录时清掉
+    replyTo: null,
   };
 
   // --- 小工具 ---
@@ -298,6 +307,12 @@
         m.text = "";
         changed = true;
       }
+      // 引用了这条消息的回复，引用里的摘要也一并清掉，
+      // 界面上显示成“该消息已撤回”
+      if (m.quote_msg_id === frame.msg_id && m.quote_text) {
+        m.quote_text = "";
+        changed = true;
+      }
     });
     if (changed && frame.group_id === state.activeChatId) {
       renderChat(false);
@@ -391,6 +406,8 @@
   // 命中的消息比首页更早时，locateMatch 会向上翻页把它找出来
   function selectChat(chatId, jumpMsgId) {
     if (!getChat(chatId)) return;
+    // 换到别的聊天时，上一次的回复状态不再保留
+    if (chatId !== state.activeChatId) clearReplyTo();
     state.activeChatId = chatId;
     state.navTab = "chats";
     // 换一个聊天，搜索条收起、上一次的高亮不再保留
@@ -644,6 +661,9 @@
     state.activeChatId = null;
     state.drawerOpen = false;
     state.globalSearchResults = null;
+    // 退出登录、被挤下线回到登录页时，回复状态一并清掉
+    state.replyTo = null;
+    renderReplyPreview();
   }
 
   function handleLogout() {
@@ -1142,11 +1162,36 @@
       col.appendChild(procEl);
     });
 
-    // 悬停在自己发的消息上出现“撤回”，点了发 RECALL
+    // 操作条上的按钮：复制文字、进入回复状态；自己消息上的“撤回”发 RECALL
+    col.querySelectorAll(".msg-copy-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        copyToClipboard(btn.dataset.text || "");
+      });
+    });
+    col.querySelectorAll(".msg-reply-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var thread = state.messages[state.activeChatId];
+        var msg = null;
+        if (thread) {
+          thread.list.forEach(function (m) {
+            if (m.msg_id === Number(btn.dataset.msgId)) msg = m;
+          });
+        }
+        if (msg) setReplyTo(msg);
+      });
+    });
     col.querySelectorAll(".recall-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var chat = getChat(state.activeChatId);
         if (chat) handleRecallMessage(chat, Number(btn.dataset.msgId));
+      });
+    });
+
+    // 引用块：点了定位到被回复的消息并高亮；已撤回的没有 data-quote-id，
+    // 点了没有反应
+    col.querySelectorAll(".msg-quote[data-quote-id]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        locateMatch(Number(el.dataset.quoteId));
       });
     });
 
@@ -1374,27 +1419,80 @@
       replyRef.textContent = "回复 @" + m.reply_to;
       wrap.appendChild(replyRef);
     }
-    wrap.appendChild(text);
-    if (isAgent && Array.isArray(m.trace) && m.trace.length) {
-      wrap.appendChild(buildTraceCard(m));
+    if (isAgent) {
+      // Agent 的消息保持靠左的卡片样式，内容区占满整行，不装气泡
+      wrap.appendChild(text);
+      if (Array.isArray(m.trace) && m.trace.length) {
+        wrap.appendChild(buildTraceCard(m));
+      }
+    } else {
+      // 用户消息装进独立气泡；带引用时正文上方显示引用块
+      var bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+      if (m.quote_msg_id != null) {
+        bubble.appendChild(buildQuoteBlock(m));
+      }
+      bubble.appendChild(text);
+      bubble.appendChild(buildMsgActions(m));
+      wrap.appendChild(bubble);
     }
     row.appendChild(avatar);
     row.appendChild(wrap);
+    return row;
+  }
 
-    // 只有自己发的普通消息可撤回；别人的消息和 Agent 的消息没有这个操作
-    if (m.kind === "text" && m.sender === state.currentUser) {
+  // 气泡里的引用块：第一行是被回复消息的发送人，下面是内容摘要（最多
+  // 两行）。摘要为空表示那条消息已撤回，只显示一行说明且不可点。
+  // 用 textContent 插入服务器内容；定位用的编号记在 data-quote-id 上，
+  // 不用 data-msg-id（那是消息定位用的属性）。
+  function buildQuoteBlock(m) {
+    var quote = document.createElement("div");
+    quote.className = "msg-quote";
+    if (m.quote_text) {
+      quote.dataset.quoteId = String(m.quote_msg_id);
+      var quoteSender = document.createElement("div");
+      quoteSender.className = "msg-quote-sender";
+      quoteSender.textContent = m.quote_sender;
+      var quoteText = document.createElement("div");
+      quoteText.className = "msg-quote-text";
+      quoteText.textContent = m.quote_text;
+      quote.appendChild(quoteSender);
+      quote.appendChild(quoteText);
+    } else {
+      quote.classList.add("revoked");
+      quote.textContent = "该消息已撤回";
+    }
+    return quote;
+  }
+
+  // 用户消息的悬停操作条：复制、回复，自己的消息再加撤回（别人的消息
+  // 没有撤回按钮）。Agent 的消息和系统提示没有操作条。按钮的事件在
+  // renderChat 里统一绑；绝对定位在气泡外侧，不占布局。
+  function buildMsgActions(m) {
+    var actions = document.createElement("div");
+    actions.className = "msg-actions";
+    var copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "msg-action-link msg-copy-btn";
+    copyBtn.dataset.text = m.text;
+    copyBtn.textContent = "复制";
+    actions.appendChild(copyBtn);
+    var replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "msg-action-link msg-reply-btn";
+    replyBtn.dataset.msgId = String(m.msg_id);
+    replyBtn.textContent = "回复";
+    actions.appendChild(replyBtn);
+    if (m.sender === state.currentUser) {
       var overWindow = Date.now() - new Date(m.ts).getTime() > RECALL_WINDOW_MS;
-      var actions = document.createElement("div");
-      actions.className = "msg-actions";
       var recallBtn = document.createElement("button");
       recallBtn.type = "button";
       recallBtn.className = "msg-action-link recall-btn";
       recallBtn.dataset.msgId = String(m.msg_id);
       recallBtn.textContent = overWindow ? "已超过 2 分钟" : "撤回";
       actions.appendChild(recallBtn);
-      row.appendChild(actions);
     }
-    return row;
+    return actions;
   }
 
   // --- 聊天详情抽屉 ---
@@ -1607,6 +1705,37 @@
     }
   }
 
+  // --- 回复状态 ---
+
+  // 点消息操作条上的“回复”：记住要回复哪条，输入区上方显示预览条。
+  // 预览条里的发送人和摘要用 textContent 插入，不拼 HTML。
+  function setReplyTo(m) {
+    state.replyTo = {
+      chatId: state.activeChatId,
+      msgId: m.msg_id,
+      sender: m.sender,
+      text: m.text,
+    };
+    renderReplyPreview();
+    els.messageInput.focus();
+  }
+
+  function clearReplyTo() {
+    if (!state.replyTo) return;
+    state.replyTo = null;
+    renderReplyPreview();
+  }
+
+  function renderReplyPreview() {
+    if (!state.replyTo) {
+      els.replyPreview.style.display = "none";
+      return;
+    }
+    els.replyPreview.style.display = "flex";
+    els.replyPreviewSender.textContent = "回复 " + state.replyTo.sender;
+    els.replyPreviewText.textContent = state.replyTo.text;
+  }
+
   function handleSendMessage() {
     if (state.disconnected) {
       showToast("连接已断开，重连期间无法发送消息");
@@ -1620,14 +1749,33 @@
       showToast("单条消息不能超过 2000 个字符");
       return;
     }
-    apiRequest("SEND", { group_id: chat.group_id, text: text }).then(function (result) {
+    // 有回复状态且属于当前聊天时，SEND 带上被回复消息的编号
+    var fields = { group_id: chat.group_id, text: text };
+    if (state.replyTo && state.replyTo.chatId === chat.group_id) {
+      fields.quote_msg_id = state.replyTo.msgId;
+    }
+    apiRequest("SEND", fields).then(function (result) {
       if (!result.ok) {
+        // 引用无效（比如那条消息刚被撤回）：提示后清掉回复状态，
+        // 输入框里的文字保留；其他失败回复状态和文字都留着，可以重试
+        if (result.code === "MSG_NOT_FOUND") {
+          showToast(result.msg || "要回复的消息不存在或已被撤回。");
+          if (state.replyTo && state.replyTo.msgId === fields.quote_msg_id) {
+            clearReplyTo();
+          }
+          return;
+        }
         showToast(result.msg || "发送失败，请重试。");
         return;
       }
+      // 发送成功：清空输入和回复状态。发送途中换了聊天的，
+      // 新聊天里的回复状态不动
       els.messageInput.value = "";
       autoResizeTextarea();
       updateCharCounter();
+      if (state.replyTo && state.replyTo.msgId === fields.quote_msg_id) {
+        clearReplyTo();
+      }
     });
   }
 
@@ -1984,6 +2132,12 @@
   });
 
   els.sendBtn.addEventListener("click", handleSendMessage);
+
+  // --- 回复预览条的事件 ---
+
+  els.cancelReplyBtn.addEventListener("click", function () {
+    clearReplyTo();
+  });
 
   // --- 聊天内搜索的事件 ---
 

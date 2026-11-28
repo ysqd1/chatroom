@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (
     ts TEXT NOT NULL,
     recalled INTEGER NOT NULL DEFAULT 0,
     reply_to TEXT,
+    quote_msg_id INTEGER,
     tool_trace TEXT
 );
 """
@@ -129,6 +130,13 @@ class AlreadyRecalledError(StoreError):
     msg = "这条消息已经撤回过了。"
 
 
+class QuoteNotFoundError(StoreError):
+    """引用回复的被引用消息不满足校验，这条回复不保存也不投递。"""
+
+    code = "MSG_NOT_FOUND"
+    msg = "要回复的消息不存在或已被撤回。"
+
+
 class RecallExpiredError(StoreError):
     code = "RECALL_EXPIRED"
     msg = "消息已发出超过 2 分钟，无法撤回。"
@@ -147,6 +155,16 @@ def _ascii_lower(text: str) -> str:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+QUOTE_SUMMARY_LEN = 200
+
+
+def _quote_summary(text: str) -> str:
+    """引用里的内容摘要：前 200 个字符，超出截断加省略号；换行原样保留。"""
+    if len(text) <= QUOTE_SUMMARY_LEN:
+        return text
+    return text[:QUOTE_SUMMARY_LEN] + "…"
 
 
 class Store:
@@ -174,6 +192,9 @@ class Store:
                 "ALTER TABLE members"
                 " ADD COLUMN join_after_msg_id INTEGER NOT NULL DEFAULT 0"
             )
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        if "quote_msg_id" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN quote_msg_id INTEGER")
 
     def close(self) -> None:
         with self._lock:
@@ -391,11 +412,15 @@ class Store:
         text: str,
         reply_to: str | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
+        quote_msg_id: int | None = None,
     ) -> dict[str, Any]:
         """把一条消息存进数据库，返回带完整字段的消息。
 
         reply_to 和 tool_trace 只有 Agent 的最终回复才带：回复给发起人，
-        工具调用记录以 JSON 存在这条消息上。
+        工具调用记录以 JSON 存在这条消息上。quote_msg_id 是引用回复里
+        被回复消息的编号，服务器只存编号，不复制它的内容；带编号时先
+        校验被引用的消息，任何一条不满足都抛 QuoteNotFoundError，这条
+        回复不保存也不投递。
         """
         ts = _now()
         trace_json = (
@@ -404,10 +429,12 @@ class Store:
             else None
         )
         with self._lock:
+            if quote_msg_id is not None:
+                self._check_quote_locked(group_id, sender, quote_msg_id)
             cursor = self._conn.execute(
                 "INSERT INTO messages(group_id, sender, kind, text, ts, recalled,"
-                " reply_to, tool_trace) VALUES(?, ?, ?, ?, ?, 0, ?, ?)",
-                (group_id, sender, kind, text, ts, reply_to, trace_json),
+                " reply_to, quote_msg_id, tool_trace) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (group_id, sender, kind, text, ts, reply_to, quote_msg_id, trace_json),
             )
             lastrowid = cursor.lastrowid
             assert lastrowid is not None
@@ -426,6 +453,8 @@ class Store:
             saved["reply_to"] = reply_to
         if tool_trace is not None:
             saved["trace"] = tool_trace
+        if quote_msg_id is not None:
+            saved["quote_msg_id"] = quote_msg_id
         return saved
 
     def assert_group_member(self, group_id: int, username: str) -> None:
@@ -473,20 +502,23 @@ class Store:
 
         只返回这个成员的可见记录：最近一次加入之后产生的消息。带 after
         取编号大于它的消息；带 before 取编号小于它的最后 limit 条（向上
-        翻页）；都不带取最近的 limit 条。
+        翻页）；都不带取最近的 limit 条。带引用的回复按请求者能否看到
+        被引用的消息补全引用字段，看不到的连编号也不带。
         """
         with self._lock:
             join_after = self._member_filter_locked(group_id, username)
             if after is not None:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to,"
+                    " tool_trace, quote_msg_id FROM messages"
                     " WHERE group_id = ? AND msg_id > ?"
                     " ORDER BY msg_id ASC LIMIT ?",
                     (group_id, max(after, join_after), limit),
                 ).fetchall()
             elif before is not None:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to,"
+                    " tool_trace, quote_msg_id FROM messages"
                     " WHERE group_id = ? AND msg_id < ? AND msg_id > ?"
                     " ORDER BY msg_id DESC LIMIT ?",
                     (group_id, before, join_after, limit),
@@ -494,13 +526,84 @@ class Store:
                 rows.reverse()
             else:
                 rows = self._conn.execute(
-                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to, tool_trace FROM messages"
+                    "SELECT msg_id, sender, kind, text, ts, recalled, reply_to,"
+                    " tool_trace, quote_msg_id FROM messages"
                     " WHERE group_id = ? AND msg_id > ?"
                     " ORDER BY msg_id DESC LIMIT ?",
                     (group_id, join_after, limit),
                 ).fetchall()
                 rows.reverse()
-        return [self._row_to_msg(row) for row in rows]
+            messages = [self._row_to_msg(row) for row in rows]
+            # 引用补全：只有看得到被引用消息的成员（编号大于他的加入位置）
+            # 才带引用字段，看不到的连编号也不带，就是一条普通消息
+            for message in messages:
+                quote_id = message.get("quote_msg_id")
+                if quote_id is None:
+                    continue
+                if int(quote_id) <= join_after:
+                    del message["quote_msg_id"]
+                    continue
+                payload = self._quote_payload_locked(group_id, int(quote_id))
+                if payload is not None:
+                    message.update(payload)
+        return messages
+
+    def _check_quote_locked(
+        self, group_id: int, sender: str, quote_msg_id: int
+    ) -> None:
+        """锁内校验被引用的消息，任何一条不满足都抛 QuoteNotFoundError。
+
+        它必须存在、和这条回复在同一个聊天里、发送者看得到（编号大于
+        他的加入位置）、没有被撤回，而且是用户发的消息（kind 为 text）。
+        校验在入库之前做。
+        """
+        row = self._conn.execute(
+            "SELECT messages.kind, messages.recalled FROM messages"
+            " JOIN members ON members.group_id = messages.group_id"
+            " JOIN users ON users.user_id = members.user_id"
+            " WHERE messages.msg_id = ? AND messages.group_id = ?"
+            "   AND users.username = ?"
+            "   AND messages.msg_id > members.join_after_msg_id",
+            (quote_msg_id, group_id, sender),
+        ).fetchone()
+        if row is None or row[0] != "text" or row[1]:
+            raise QuoteNotFoundError()
+
+    def _quote_payload_locked(
+        self, group_id: int, quote_msg_id: int
+    ) -> dict[str, Any] | None:
+        """锁内取被引用消息当前的引用字段：编号、发送人、内容摘要。
+
+        摘要按那条消息此刻的内容取，所以它撤回后引用里自然没有原文；
+        消息不存在时返回 None（调用方把这条回复当成普通消息下发）。
+        """
+        row = self._conn.execute(
+            "SELECT sender, text FROM messages WHERE msg_id = ? AND group_id = ?",
+            (quote_msg_id, group_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "quote_msg_id": quote_msg_id,
+            "quote_sender": str(row[0]),
+            "quote_text": _quote_summary(str(row[1])),
+        }
+
+    def quote_payload(self, group_id: int, quote_msg_id: int) -> dict[str, Any] | None:
+        """被引用消息当前的引用字段，投递时按此刻状态取。"""
+        with self._lock:
+            return self._quote_payload_locked(group_id, quote_msg_id)
+
+    def member_join_afters(self, group_id: int) -> dict[str, int]:
+        """群里每个成员的可见记录下界：编号大于它才可见，按用户名。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT users.username, members.join_after_msg_id FROM members"
+                " JOIN users ON users.user_id = members.user_id"
+                " WHERE members.group_id = ?",
+                (group_id,),
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
 
     @staticmethod
     def _row_to_msg(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -518,6 +621,10 @@ class Store:
             message["reply_to"] = str(row[6])
         if row[7] is not None:
             message["trace"] = json.loads(str(row[7]))
+        # 引用回复只带编号（第 9 列，只有拉记录的查询取它）：
+        # 发送人和摘要由调用方按被引用消息当前的状态补全
+        if len(row) > 8 and row[8] is not None:
+            message["quote_msg_id"] = int(row[8])
         return message
 
     def recall_message(

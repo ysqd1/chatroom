@@ -46,9 +46,25 @@ def deliver_message(server: "ChatServer", group_id: int, saved: dict[str, Any]) 
 
     建群、进群、拉人、发消息、Agent 回复都用这一个入口；投递名单不是
     全体成员的变体（例如退群只发给留下的人）单独写，不在这里。
+    带引用的回复按被引用消息此刻的状态补全引用字段，且只对看得到被
+    引用消息的成员带（编号不大于他的加入位置就收不到，对他来说这是
+    一条普通消息）。
     """
     members = server.store.member_names(group_id)
-    server.deliver_to_users(members, message_frame(group_id, saved))
+    quote_id = saved.get("quote_msg_id")
+    if quote_id is None:
+        server.deliver_to_users(members, message_frame(group_id, saved))
+    else:
+        # 带引用的回复逐个成员发：引用字段按被引用消息此刻的状态取，
+        # 只给看得到那条消息的成员；看不到的成员收到不带引用的普通消息
+        payload = server.store.quote_payload(group_id, quote_id)
+        plain = {key: value for key, value in saved.items() if key != "quote_msg_id"}
+        join_afters = server.store.member_join_afters(group_id)
+        for member in members:
+            frame = message_frame(group_id, plain)
+            if payload is not None and quote_id > join_afters.get(member, 0):
+                frame.update(payload)
+            server.deliver_to_users([member], frame)
     server.push_chats(members)
 
 
@@ -367,9 +383,20 @@ def _handle_send(server: "ChatServer", conn: "Connection", msg: dict[str, Any]) 
     if not isinstance(text, str) or not 1 <= len(text) <= MAX_MESSAGE_LEN:
         conn.send_error("INVALID_INPUT", "消息长度需在 1 到 2000 个字符之间。", ref)
         return
+    # 引用回复的被回复消息编号可以不带；带了就必须是范围内的整数
+    quote_msg_id = msg.get("quote_msg_id")
+    if quote_msg_id is not None and not (
+        isinstance(quote_msg_id, int)
+        and not isinstance(quote_msg_id, bool)
+        and SQLITE_INT_MIN <= quote_msg_id <= SQLITE_INT_MAX
+    ):
+        conn.send_error("INVALID_INPUT", "回复的消息编号不正确。", ref)
+        return
     try:
         server.store.assert_group_member(group_id, sender)
-        saved = server.store.post_message(group_id, sender, "text", text)
+        saved = server.store.post_message(
+            group_id, sender, "text", text, quote_msg_id=quote_msg_id
+        )
     except StoreError as exc:
         conn.send_error(exc.code, exc.msg, ref)
         return
