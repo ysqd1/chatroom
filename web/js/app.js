@@ -1324,6 +1324,14 @@
     ta.remove();
   }
 
+  // 工具调用耗时的文字。服务器把每次调用的耗时向下取整到毫秒，本地查库
+  // 常常不到 1 毫秒，这时显示“<1 ms”而不是 0。合计是几次调用加起来的，
+  // 每次都不到 1 毫秒时只能说合计小于调用次数
+  function formatLatency(ms, calls) {
+    if (ms > 0) return ms + " ms";
+    return calls > 1 ? "<" + calls + " ms" : "<1 ms";
+  }
+
   // 回复下方的工具调用过程：默认收起，只显示一行摘要，点开看每一步
   function buildTraceCard(m) {
     var trace = m.trace || [];
@@ -1342,7 +1350,7 @@
         '<span class="trace-tool-name">#' + (i + 1) + " " + escapeHtml(t.tool) + "</span>" +
         '<div class="trace-step-metrics">' +
         '<span class="scope-ok">' + (t.in_scope ? "✓ 可读范围内" : "越权拦截") + "</span>" +
-        "<span>" + (t.latency_ms || 0) + " ms</span>" +
+        "<span>" + formatLatency(t.latency_ms || 0, 1) + "</span>" +
         "</div>" +
         "</div>" +
         '<div class="trace-json">args: ' + escapeHtml(JSON.stringify(t.args)) + "</div>" +
@@ -1356,7 +1364,7 @@
     card.innerHTML =
       '<button type="button" class="trace-toggle">' +
       '<svg class="trace-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>' +
-      "<span>已检索 " + escapeHtml(scannedCount) + " 条历史消息 · " + totalMs + "ms</span>" +
+      "<span>已检索 " + escapeHtml(scannedCount) + " 条历史消息 · " + formatLatency(totalMs, trace.length) + "</span>" +
       "</button>" +
       '<div class="trace-body">' + stepsHtml + "</div>";
     return card;
