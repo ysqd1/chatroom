@@ -13,7 +13,7 @@
 - Windows 10 或 11（在 Windows 11、Python 3.12 上开发和验证）。
 - Python 3.12 或更新。**只用标准库，不需要 `pip install` 任何东西。**
 - 任意现代浏览器。
-- 要用 Agent，需要一个智谱模型的 API key。不配也能聊天，只是 `@Agent` 会提示
+- 要用 Agent，需要在.env配置 API key。不配也能聊天，只是 `@Agent` 会提示
   「Agent 暂时不可用（聊天功能照常）」。
 
 ## 第一次运行
